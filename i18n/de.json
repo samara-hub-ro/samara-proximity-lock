@@ -85,7 +85,6 @@
   "lock.btAdapterOff": "Proximity Lock: Bluetooth-Adapter ist ausgeschaltet",
   "lock.intruderTitle": "SICHERHEITSWARNUNG — UNBEFUGTER VERSUCH PROTOKOLLIERT",
   "lock.intruderAttemptLabel": "FEHLGESCHLAGENER ENTSPERRVERSUCH",
-  "lock.intruderCompactNote": "Im Protokoll erfasst. Es wird kein Passwort gespeichert.",
   "lock.intruderSubtitle": "Jeder fehlgeschlagene Versuch wird mit Uhrzeit und Handy-Status erfasst. Es wird nie ein Passwort gespeichert.",
   "lock.intruderSpecTitle": "TECHNISCHE PERSISTENZ-SPEZIFIKATIONEN (ANTI-SHUTDOWN):",
   "lock.intruderSpecBody": "Nur Uhrzeit, Versuchsnummer und Handy-Status werden ins Protokoll geschrieben (Modus 0600). Das eingegebene Passwort wird nie gelesen, angezeigt oder gespeichert.",
@@ -353,5 +352,8 @@
   "lock.intruderAttemptNo": "Versuch Nr. %1",
   "lock.authError": "Der Authentifizierungsdienst meldete einen Fehler. Versuchen Sie es erneut.",
   "p2.ev.auth_error": "Authentifizierungsfehler",
-  "p2.noPasswords": "Dieses Plugin liest, zeigt oder speichert das eingegebene Passwort nie. Nur Uhrzeit, Versuchsnummer und Handy-Status werden erfasst."
+  "p2.noPasswords": "Dieses Plugin liest, zeigt oder speichert das eingegebene Passwort nie. Nur Uhrzeit, Versuchsnummer und Handy-Status werden erfasst.",
+  "lock.intruderNote1": "Im manipulationssicheren Protokoll erfasst. Der Besitzer wird es sehen.",
+  "lock.intruderNote2": "Wiederholte Versuche. Jeder steht im Protokoll und ist dem Besitzer gemeldet.",
+  "lock.intruderNote3": "EINDRINGEN GEMELDET. Hartnäckige Versuche. Der Besitzer wird jeden einzelnen sehen."
 }

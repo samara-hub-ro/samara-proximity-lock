@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.5.1 — 2026-11-20
+
+- **Deterrent without a password:** the lock screen shows an escalating warning (1-2 attempts: recorded and visible to the owner; 3-4: repeated and flagged; 5+: intrusion flagged), in six languages. Every claim is true: the journal is hash-chained and the owner sees the "while you were away" report.
+
 ## 1.5.0 — 2026-11-20
 
 Security release, in response to the marketplace review of 1.4.0 (high severity).

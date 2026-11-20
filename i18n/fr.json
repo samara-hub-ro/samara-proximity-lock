@@ -85,7 +85,6 @@
   "lock.btAdapterOff": "Proximity Lock : Adaptateur Bluetooth désactivé",
   "lock.intruderTitle": "ALERTE DE SÉCURITÉ — TENTATIVE NON AUTORISÉE ENREGISTRÉE",
   "lock.intruderAttemptLabel": "TENTATIVE DE DÉVERROUILLAGE ÉCHOUÉE",
-  "lock.intruderCompactNote": "Enregistrée dans le journal. Aucun mot de passe n'est conservé.",
   "lock.intruderSubtitle": "Chaque tentative échouée est enregistrée avec l'heure et l'état du téléphone. Aucun mot de passe n'est conservé.",
   "lock.intruderSpecTitle": "SPÉCIFICATIONS DE PERSISTANCE (STOCKAGE ANTI-EXTINCTION) :",
   "lock.intruderSpecBody": "Seuls l'heure, le numéro de la tentative et l'état du téléphone sont écrits dans le journal (mode 0600). Le mot de passe saisi n'est jamais lu, affiché ni stocké.",
@@ -353,5 +352,8 @@
   "lock.intruderAttemptNo": "Tentative n° %1",
   "lock.authError": "Le service d'authentification a signalé une erreur. Réessayez.",
   "p2.ev.auth_error": "Erreur d'authentification",
-  "p2.noPasswords": "Ce plugin ne lit, n'affiche et ne stocke jamais le mot de passe saisi. Seuls l'heure, le numéro de la tentative et l'état du téléphone sont enregistrés."
+  "p2.noPasswords": "Ce plugin ne lit, n'affiche et ne stocke jamais le mot de passe saisi. Seuls l'heure, le numéro de la tentative et l'état du téléphone sont enregistrés.",
+  "lock.intruderNote1": "Enregistrée dans le journal inviolable. Le propriétaire la verra.",
+  "lock.intruderNote2": "Tentatives répétées. Chacune est dans le journal et signalée au propriétaire.",
+  "lock.intruderNote3": "INTRUSION SIGNALÉE. Tentatives persistantes. Le propriétaire les verra toutes."
 }

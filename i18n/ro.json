@@ -85,7 +85,6 @@
   "lock.btAdapterOff": "Proximity Lock: Adaptorul Bluetooth este oprit",
   "lock.intruderTitle": "ALERTĂ DE SECURITATE — TENTATIVĂ NEAUTORIZATĂ ÎNREGISTRATĂ",
   "lock.intruderAttemptLabel": "ÎNCERCARE EȘUATĂ DE DEBLOCARE",
-  "lock.intruderCompactNote": "Înregistrată în jurnal. Nicio parolă nu se păstrează.",
   "lock.intruderSubtitle": "Fiecare încercare eșuată se înregistrează cu ora și starea telefonului. Nicio parolă nu se păstrează.",
   "lock.intruderSpecTitle": "SPECIFICAȚII TEHNICE PERSISTENȚĂ (MEMORARE ANTI-SHUTDOWN):",
   "lock.intruderSpecBody": "Doar ora, numărul încercării și starea telefonului se scriu în jurnal (mod 0600). Parola tastată nu se citește, nu se afișează și nu se stochează.",
@@ -353,5 +352,8 @@
   "lock.intruderAttemptNo": "Încercarea nr. %1",
   "lock.authError": "Serviciul de autentificare a raportat o eroare. Încearcă din nou.",
   "p2.ev.auth_error": "Eroare de autentificare",
-  "p2.noPasswords": "Acest plugin nu citește, nu afișează și nu stochează niciodată parola tastată. Se înregistrează doar ora, numărul încercării și starea telefonului."
+  "p2.noPasswords": "Acest plugin nu citește, nu afișează și nu stochează niciodată parola tastată. Se înregistrează doar ora, numărul încercării și starea telefonului.",
+  "lock.intruderNote1": "Înregistrată în jurnalul sigilat. Proprietarul o va vedea.",
+  "lock.intruderNote2": "Încercări repetate. Fiecare e în jurnal și semnalată proprietarului.",
+  "lock.intruderNote3": "INTRUZIUNE SEMNALATĂ. Încercări persistente. Proprietarul le va vedea pe toate."
 }

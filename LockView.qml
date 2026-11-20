@@ -1380,9 +1380,10 @@ Item {
             Text {
               width: parent.width
               textFormat: Text.PlainText
-              text: strings.t("lock.intruderCompactNote")
-              color: Commons.Color.lock.text
+              text: strings.t(root.failedAttempts >= 5 ? "lock.intruderNote3" : (root.failedAttempts >= 3 ? "lock.intruderNote2" : "lock.intruderNote1"))
+              color: root.failedAttempts >= 5 ? "#FCA5A5" : Commons.Color.lock.text
               font.family: Style.font.family
+              font.bold: root.failedAttempts >= 5
               font.pixelSize: Style.font.caption
               horizontalAlignment: Text.AlignHCenter
               wrapMode: Text.WordWrap

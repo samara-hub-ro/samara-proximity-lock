@@ -85,7 +85,6 @@
   "lock.btAdapterOff": "Proximity Lock: Bluetooth adapter kikapcsolva",
   "lock.intruderTitle": "BIZTONSÁGI RIASZTÁS — JOGOSULATLAN KÍSÉRLET RÖGZÍTVE",
   "lock.intruderAttemptLabel": "SIKERTELEN FELOLDÁSI KÍSÉRLET",
-  "lock.intruderCompactNote": "Rögzítve a naplóban. Jelszót nem tárolunk.",
   "lock.intruderSubtitle": "Minden sikertelen kísérletet rögzítünk az időponttal és a telefon állapotával. Jelszót soha nem tárolunk.",
   "lock.intruderSpecTitle": "TECHNIKAI TARTÓSSÁGI SPECIFIKÁCIÓK (LEÁLLÍTÁS ELLENI VÉDELEM):",
   "lock.intruderSpecBody": "Csak az időpont, a kísérlet sorszáma és a telefon állapota kerül a naplóba (0600 mód). A beírt jelszót soha nem olvassuk, jelenítjük meg és tároljuk.",
@@ -353,5 +352,8 @@
   "lock.intruderAttemptNo": "%1. kísérlet",
   "lock.authError": "A hitelesítési szolgáltatás hibát jelzett. Próbálja újra.",
   "p2.ev.auth_error": "Hitelesítési hiba",
-  "p2.noPasswords": "Ez a bővítmény soha nem olvassa, jeleníti meg vagy tárolja a beírt jelszót. Csak az időpont, a kísérlet sorszáma és a telefon állapota kerül rögzítésre."
+  "p2.noPasswords": "Ez a bővítmény soha nem olvassa, jeleníti meg vagy tárolja a beírt jelszót. Csak az időpont, a kísérlet sorszáma és a telefon állapota kerül rögzítésre.",
+  "lock.intruderNote1": "Rögzítve a manipulálásbiztos naplóban. A tulajdonos látni fogja.",
+  "lock.intruderNote2": "Ismételt kísérletek. Mindegyik a naplóban van, és jelezve a tulajdonosnak.",
+  "lock.intruderNote3": "BEHATOLÁS JELEZVE. Kitartó kísérletek. A tulajdonos mindegyiket látni fogja."
 }

@@ -183,7 +183,7 @@ class TestProximityLockBt(unittest.TestCase):
             with open(path, "r", encoding="utf-8") as fh:
                 data = json.load(fh)
             self.assertIsInstance(data, dict)
-            for req_key in ("setting.language", "lang.auto", "lock.intruderAttemptLabel", "lock.intruderCompactNote"):
+            for req_key in ("setting.language", "lang.auto", "lock.intruderAttemptLabel", "lock.intruderNote1", "lock.intruderNote2", "lock.intruderNote3"):
                 self.assertIn(req_key, data, f"Missing {req_key} in {lang}.json")
             catalogs[lang] = set(data.keys())
 

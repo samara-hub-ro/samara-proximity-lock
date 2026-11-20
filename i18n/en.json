@@ -85,7 +85,6 @@
   "lock.btAdapterOff": "Proximity Lock: Bluetooth adapter is turned off",
   "lock.intruderTitle": "SECURITY ALERT — UNAUTHORIZED ATTEMPT LOGGED",
   "lock.intruderAttemptLabel": "FAILED UNLOCK ATTEMPT",
-  "lock.intruderCompactNote": "Recorded in the journal. No password is kept.",
   "lock.intruderSubtitle": "Each failed attempt is recorded with its time and the phone state. No password is ever kept.",
   "lock.intruderSpecTitle": "TECHNICAL PERSISTENCE SPECIFICATIONS (ANTI-SHUTDOWN STORAGE):",
   "lock.intruderSpecBody": "Only the time, the attempt number and the phone state are written to the journal (mode 0600). The typed password is never read, shown or stored.",
@@ -353,5 +352,8 @@
   "lock.intruderAttemptNo": "Attempt #%1",
   "lock.authError": "The authentication service reported an error. Try again.",
   "p2.ev.auth_error": "Authentication error",
-  "p2.noPasswords": "This plugin never reads, shows or stores the password you type. Only the time, the attempt number and the phone state are recorded."
+  "p2.noPasswords": "This plugin never reads, shows or stores the password you type. Only the time, the attempt number and the phone state are recorded.",
+  "lock.intruderNote1": "Recorded in the tamper-evident journal. The owner will see it.",
+  "lock.intruderNote2": "Repeated attempts. Every one is in the journal and flagged for the owner.",
+  "lock.intruderNote3": "INTRUSION FLAGGED. Persistent attempts. The owner will see every one of them."
 }

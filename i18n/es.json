@@ -85,7 +85,6 @@
   "lock.btAdapterOff": "Proximity Lock: Adaptador Bluetooth apagado",
   "lock.intruderTitle": "ALERTA DE SEGURIDAD — INTENTO NO AUTORIZADO REGISTRADO",
   "lock.intruderAttemptLabel": "INTENTO DE DESBLOQUEO FALLIDO",
-  "lock.intruderCompactNote": "Registrado en el registro. No se guarda ninguna contraseña.",
   "lock.intruderSubtitle": "Cada intento fallido se registra con su hora y el estado del teléfono. Nunca se guarda ninguna contraseña.",
   "lock.intruderSpecTitle": "ESPECIFICACIONES TÉCNICAS DE PERSISTENCIA (ANTI-APAGADO):",
   "lock.intruderSpecBody": "Solo la hora, el número de intento y el estado del teléfono se escriben en el registro (modo 0600). La contraseña escrita nunca se lee, muestra ni guarda.",
@@ -353,5 +352,8 @@
   "lock.intruderAttemptNo": "Intento n.º %1",
   "lock.authError": "El servicio de autenticación informó de un error. Inténtalo de nuevo.",
   "p2.ev.auth_error": "Error de autenticación",
-  "p2.noPasswords": "Este plugin nunca lee, muestra ni guarda la contraseña que escribes. Solo se registran la hora, el número de intento y el estado del teléfono."
+  "p2.noPasswords": "Este plugin nunca lee, muestra ni guarda la contraseña que escribes. Solo se registran la hora, el número de intento y el estado del teléfono.",
+  "lock.intruderNote1": "Registrada en el registro a prueba de manipulación. El propietario la verá.",
+  "lock.intruderNote2": "Intentos repetidos. Cada uno está en el registro y marcado para el propietario.",
+  "lock.intruderNote3": "INTRUSIÓN SEÑALADA. Intentos persistentes. El propietario verá cada uno."
 }
