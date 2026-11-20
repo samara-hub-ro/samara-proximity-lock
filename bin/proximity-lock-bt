@@ -1,0 +1,2034 @@
+#!/usr/bin/env python3
+"""
+omalock-bt — Bluetooth security & proximity engine for Omalock (samara-hub-ro.omalock).
+
+Performs multi-layered Bluetooth authentication and proximity verification:
+1. BlueZ D-Bus verification (Address, Paired, Bonded, Trusted, Connected, Services/Modalias).
+2. Linux Kernel HCI verification via AF_BLUETOOTH (BTPROTO_HCI) ioctl HCIGETCONNINFO & HCIGETAUTHINFO:
+   - Confirms active baseband connection state (BT_CONNECTED == 1).
+   - Confirms hardware Link Key challenge-response authentication (HCI_LM_AUTH == 0x0002).
+   - Confirms active link-layer encryption (HCI_LM_ENCRYPT == 0x0004).
+   This prevents MAC spoofing attacks because a spoofed MAC cannot complete LMP authentication
+   or establish link encryption without the 128-bit link key stored in BlueZ.
+3. Cryptographic device profile fingerprint (SHA-256 over normalized MAC, AddressType, Modalias,
+   and core Bluetooth service UUIDs) stored with 0600 permissions in ~/.config/omarchy/omalock-device.json.
+4. Live hardware RSSI measurement via HCI OGF_STATUS_PARAM / OCF_READ_RSSI (0x1405) with automatic
+   normalization across Classic BR/EDR (Golden Receive Power Range dB) and BLE (absolute dBm).
+"""
+
+import fcntl
+import hashlib
+import json
+import os
+import re
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.parse
+import urllib.request
+from typing import Any, Dict, List, Optional, Tuple
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import proximity_evidence  # noqa: E402
+import proximity_journal  # noqa: E402
+import proximity_posture  # noqa: E402
+
+# Linux Kernel Bluetooth HCI constants (<bluetooth/hci.h>, <bluetooth/hci_sock.h>)
+SOL_HCI = 0
+HCI_FILTER = 2
+HCIGETCONNINFO = 0x800448D5
+HCIGETAUTHINFO = 0x800448D7
+
+ACL_LINK = 1
+LE_LINK = 0x80
+BT_CONNECTED = 1
+
+HCI_LM_MASTER = 0x0001
+HCI_LM_AUTH = 0x0002
+HCI_LM_ENCRYPT = 0x0004
+HCI_LM_TRUSTED = 0x0008
+HCI_LM_RELIABLE = 0x0010
+HCI_LM_SECURE = 0x0020
+
+MAC_RE = re.compile(r"^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$")
+
+
+def config_dir() -> str:
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    if xdg:
+        return os.path.join(xdg, "omarchy")
+    return os.path.join(os.path.expanduser("~"), ".config", "omarchy")
+
+
+def device_file_path() -> str:
+    override = os.environ.get("PROXIMITY_LOCK_DEVICE_FILE") or os.environ.get("OMALOCK_DEVICE_FILE")
+    if override:
+        return override
+    return os.path.join(config_dir(), "proximity-lock-device.json")
+
+
+def settings_file_path() -> str:
+    override = os.environ.get("PROXIMITY_LOCK_SETTINGS_FILE") or os.environ.get("OMALOCK_SETTINGS_FILE")
+    if override:
+        return override
+    return os.path.join(config_dir(), "proximity-lock-settings.json")
+
+
+def intruders_file_path() -> str:
+    override = os.environ.get("PROXIMITY_LOCK_INTRUDERS_FILE")
+    if override:
+        return override
+    return os.path.join(config_dir(), "proximity-lock-intruders.json")
+
+
+def weather_cache_file_path() -> str:
+    override = os.environ.get("PROXIMITY_LOCK_WEATHER_FILE")
+    if override:
+        return override
+    return os.path.join(config_dir(), "proximity-lock-weather-cache.json")
+
+
+def threat_cache_file_path() -> str:
+    override = os.environ.get("PROXIMITY_LOCK_THREAT_FILE")
+    if override:
+        return override
+    return os.path.join(config_dir(), "proximity-lock-threat-cache.json")
+
+
+KNOWN_CITY_COORDS: Dict[str, Tuple[str, float, float]] = {
+    "bucurești": ("București", 44.4268, 26.1025),
+    "bucuresti": ("București", 44.4268, 26.1025),
+    "bucharest": ("București", 44.4268, 26.1025),
+    "pitești": ("Pitești", 44.8565, 24.8692),
+    "pitesti": ("Pitești", 44.8565, 24.8692),
+    "cluj-napoca": ("Cluj-Napoca", 46.7712, 23.6236),
+    "cluj": ("Cluj-Napoca", 46.7712, 23.6236),
+    "timișoara": ("Timișoara", 45.7489, 21.2087),
+    "timisoara": ("Timișoara", 45.7489, 21.2087),
+    "iași": ("Iași", 47.1585, 27.6014),
+    "iasi": ("Iași", 47.1585, 27.6014),
+    "constanța": ("Constanța", 44.1598, 28.6348),
+    "constanta": ("Constanța", 44.1598, 28.6348),
+    "brașov": ("Brașov", 45.6427, 25.5887),
+    "brasov": ("Brașov", 45.6427, 25.5887),
+}
+
+
+DEFAULT_SETTINGS: Dict[str, Any] = {
+    "version": 1,
+    "enabled": True,
+    "language": "ro",              # "auto", "ro", "en", "fr", "hu", "de", "es"
+    "autoLock": True,
+    "autoUnlock": False,           # Touching the FIDO2 key is required by default when phone is in range
+    "distanceLock": True,
+    "graceSeconds": 5,
+    "distancePreset": "far",       # "medium" (~4m), "far" (~7m), "very_far" (~10m)
+    "unlockMinPreset": "far",      # "near" (~2m), "medium" (~4m), "far" (~7m)
+    "reconnectIntervalSec": 4,
+    "notifications": True,
+    "cyberHud": True,
+    "lockScreenTimeoutSec": 3600,  # 3600s = 1 hour default before display blanks
+    "weatherCity": "București",    # Default weather location set to București
+    "fidoEnabled": True,           # Enable FIDO2/U2F physical security key integration
+    "fidoLockOnUnplug": True,      # Instantly lock session when FIDO2 key is unplugged from USB
+    "fidoRequirePhone": False,     # Independent FIDO2 key by default: allow FIDO touch unlock even when phone is disconnected
+    # --- Posture (system status around the Halo), journal and evidence ---
+    "uiDesign": "halo",            # "halo" (Presence Halo) or "classic" (previous screen). Safety net.
+    "hardwareLine": True,          # show the CPU/GPU/NVMe/RAM/battery line after verification
+    "reportMinAwaySec": 60,        # show the "while you were away" report after this many seconds locked (0 = never)
+    "samaraCorner": True,          # the small SAMARA seed-to-tree animation in the lock screen corner
+    "reduceMotion": False,         # Halo redraws once a second instead of 25 times, no shake or shock waves
+    "discreetMode": True,          # hide system details from anyone who is not the verified owner
+    "context": "auto",             # "auto", "home", "office", "public" (public hides details, no auto-unlock)
+    "postureEnabled": True,
+    "postureIntervalSec": 10,
+    "postureCategories": ["def", "cfg", "dev", "exp", "net", "ai", "priv"],
+    "aiProcessNames": [],          # empty = built-in list (claude, codex, ollama, ...); add your own names here
+    "watchExtraFiles": [],         # extra files to watch for changes (paths)
+    "netIgnoreProcesses": [],      # programs whose network use should never raise a "new program" notice
+    "intruderPhoto": False,        # OFF by default. One webcam frame per wrong password, stored locally only
+    "cameraDevice": "auto",
+}
+
+
+def sanitize_text(value: Any, max_len: int = 64) -> str:
+    raw = str("" if value is None else value)
+    cleaned = re.sub(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]", " ", raw).strip()
+    return cleaned[:max_len]
+
+
+def normalize_mac(mac: str) -> str:
+    text = str(mac or "").strip().upper().replace("-", ":")
+    if not MAC_RE.match(text):
+        return ""
+    return text
+
+
+def atomic_write_json(path: str, data: Dict[str, Any], mode: int = 0o600) -> None:
+    parent = os.path.dirname(path)
+    os.makedirs(parent, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".omalock.", dir=parent, text=True)
+    try:
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2, sort_keys=True, ensure_ascii=False)
+            f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, path)
+        os.chmod(path, mode)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def load_json_file(path: str) -> Optional[Dict[str, Any]]:
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            if isinstance(data, dict):
+                return data
+    except Exception:
+        pass
+    return None
+
+
+def load_settings() -> Dict[str, Any]:
+    merged = dict(DEFAULT_SETTINGS)
+    stored = load_json_file(settings_file_path())
+    if stored:
+        for k, default_val in DEFAULT_SETTINGS.items():
+            if k in stored and type(stored[k]) is type(default_val):
+                merged[k] = stored[k]
+    merged["graceSeconds"] = max(2, min(60, int(merged.get("graceSeconds", 5))))
+    merged["reconnectIntervalSec"] = max(2, min(30, int(merged.get("reconnectIntervalSec", 4))))
+    timeout_sec = int(merged.get("lockScreenTimeoutSec", 3600))
+    merged["lockScreenTimeoutSec"] = 0 if timeout_sec <= 0 else max(15, min(86400, timeout_sec))
+    merged["weatherCity"] = sanitize_text(merged.get("weatherCity", ""), 48)
+    lang = sanitize_text(merged.get("language", "ro"), 12).lower()
+    if lang not in ("auto", "ro", "en", "fr", "hu", "de", "es"):
+        lang = "ro"
+    merged["language"] = lang
+    if merged.get("distancePreset") not in ("medium", "far", "very_far"):
+        merged["distancePreset"] = "far"
+    if merged.get("unlockMinPreset") not in ("near", "medium", "far"):
+        merged["unlockMinPreset"] = "far"
+    merged["postureIntervalSec"] = max(5, min(120, int(merged.get("postureIntervalSec", 10))))
+    if merged.get("context") not in ("auto", "home", "office", "public"):
+        merged["context"] = "auto"
+    cats = [c for c in merged.get("postureCategories", []) if c in proximity_posture.CATEGORY_IDS]
+    merged["postureCategories"] = cats or list(proximity_posture.CATEGORY_IDS)
+    merged["aiProcessNames"] = [sanitize_text(n, 40) for n in merged.get("aiProcessNames", []) if str(n).strip()][:50]
+    merged["watchExtraFiles"] = [sanitize_text(p, 200) for p in merged.get("watchExtraFiles", []) if str(p).strip()][:30]
+    merged["netIgnoreProcesses"] = [sanitize_text(n, 40) for n in merged.get("netIgnoreProcesses", []) if str(n).strip()][:50]
+    merged["reportMinAwaySec"] = max(0, min(86400, int(merged.get("reportMinAwaySec", 60))))
+    if merged.get("uiDesign") not in ("halo", "classic"):
+        merged["uiDesign"] = "halo"
+    for gone in ("intruderPasswordDisplay", "intruderStorePassword"):
+        merged.pop(gone, None)  # removed in 1.5.0: the typed password is never kept
+    merged["cameraDevice"] = sanitize_text(merged.get("cameraDevice", "auto"), 40) or "auto"
+    return merged
+
+
+def load_intruders() -> List[Dict[str, Any]]:
+    data = load_json_file(intruders_file_path())
+    if not data or not isinstance(data.get("entries"), list):
+        return []
+    out: List[Dict[str, Any]] = []
+    legacy = False
+    for item in data["entries"][:50]:
+        if not isinstance(item, dict):
+            continue
+        if "password" in item or "masked" in item:
+            legacy = True
+        out.append(
+            {
+                "id": int(item.get("id") or 0),
+                "timestamp": sanitize_text(item.get("timestamp") or "", 24),
+                "timeShort": sanitize_text(item.get("timeShort") or "", 12),
+                "dateShort": sanitize_text(item.get("dateShort") or "", 14),
+                "attempt": max(0, min(9999, int(item.get("attempt") or 0))),
+                "deviceState": sanitize_text(item.get("deviceState") or "", 24),
+                "photo": sanitize_text(item.get("photo") or "", 40),
+            }
+        )
+    if legacy:
+        # Entries written before 1.5.0 carried the typed password (or part of it): scrub them from disk.
+        try:
+            atomic_write_json(intruders_file_path(), {"version": 2, "entries": out}, mode=0o600)
+        except OSError:
+            pass
+    return out
+
+
+def weather_icon_and_key(wmo_code: int, is_day: int) -> Tuple[str, str]:
+    c = int(wmo_code or 0)
+    night = int(is_day if is_day is not None else 1) == 0
+    if c == 0:
+        return ("" if night else "", "weather.clear")
+    if c in (1, 2):
+        return ("" if night else "", "weather.partlyCloudy")
+    if c == 3:
+        return ("", "weather.cloudy")
+    if c in (45, 48):
+        return ("\ue346" if night else "\ue313", "weather.fog")
+    if c in (51, 53, 55, 56, 57, 61):
+        return ("", "weather.drizzle")
+    if c in (63, 65, 66, 67, 80, 81, 82):
+        return ("", "weather.rain")
+    if c in (71, 73, 75, 77, 85, 86):
+        return ("", "weather.snow")
+    if c in (95, 96, 99):
+        return ("", "weather.storm")
+    return ("", "weather.cloudy")
+
+
+def safe_https_json(url: str, timeout: float = 2.5, max_bytes: int = 16384) -> Optional[Dict[str, Any]]:
+    if not url.startswith("https://"):
+        return None
+    req = urllib.request.Request(
+        url, headers={"User-Agent": "Omarchy-ProximityLock/1.2", "Accept": "application/json"}
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read(max_bytes)
+            parsed = json.loads(raw.decode("utf-8", errors="replace"))
+            if isinstance(parsed, dict):
+                return parsed
+    except Exception:
+        pass
+    return None
+
+
+def safe_https_json_any(url: str, timeout: float = 2.5, max_bytes: int = 32768) -> Any:
+    if not url.startswith("https://"):
+        return None
+    req = urllib.request.Request(
+        url, headers={"User-Agent": "Omarchy-ProximityLock/1.2", "Accept": "application/json"}
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read(max_bytes)
+            return json.loads(raw.decode("utf-8", errors="replace"))
+    except Exception:
+        pass
+    return None
+
+
+def load_cached_weather(city_override: str = "") -> Optional[Dict[str, Any]]:
+    cached = load_json_file(weather_cache_file_path())
+    if not cached:
+        return None
+    clean_override = sanitize_text(city_override, 48).lower()
+    cached_override = sanitize_text(cached.get("configuredCity", ""), 48).lower()
+    if clean_override != cached_override:
+        return None
+    return {
+        "city": sanitize_text(cached.get("city", ""), 40),
+        "tempC": int(cached.get("tempC", 0)),
+        "feelsLikeC": int(cached.get("feelsLikeC", 0)),
+        "humidity": int(cached.get("humidity", 0)),
+        "windKmh": int(cached.get("windKmh", 0)),
+        "weatherCode": int(cached.get("weatherCode", 0)),
+        "isDay": int(cached.get("isDay", 1)),
+        "icon": sanitize_text(cached.get("icon", ""), 8),
+        "conditionKey": sanitize_text(cached.get("conditionKey", "weather.cloudy"), 32),
+        "updatedAt": int(cached.get("updatedAt", 0)),
+    }
+
+
+def fetch_and_cache_weather(force: bool = False) -> Dict[str, Any]:
+    settings = load_settings()
+    city_override = sanitize_text(settings.get("weatherCity", ""), 48)
+    now_sec = int(time.time())
+
+    if not force:
+        cached = load_cached_weather(city_override)
+        if cached and (now_sec - int(cached.get("updatedAt", 0))) < 900:
+            return cached
+
+    city_name = ""
+    lat: Optional[float] = None
+    lon: Optional[float] = None
+
+    # 1. Explicit city override from plugin settings (with fast local coords for București & major cities)
+    if city_override:
+        known = KNOWN_CITY_COORDS.get(city_override.strip().lower())
+        if known:
+            city_name, lat, lon = known
+        else:
+            city_name = city_override
+            q = urllib.parse.quote(city_override)
+            geo = safe_https_json(
+                f"https://geocoding-api.open-meteo.com/v1/search?name={q}&count=1&language=ro&format=json"
+            )
+            if geo and isinstance(geo.get("results"), list) and len(geo["results"]) > 0:
+                first = geo["results"][0]
+                if isinstance(first, dict):
+                    city_name = sanitize_text(first.get("name") or city_override, 40)
+                    try:
+                        lat = float(first["latitude"])
+                        lon = float(first["longitude"])
+                    except (KeyError, TypeError, ValueError):
+                        pass
+
+    # 2. Default to București when auto or unresolved
+    if lat is None or lon is None:
+        lat = 44.4268
+        lon = 26.1025
+        if not city_name:
+            city_name = "București"
+
+    forecast_url = (
+        f"https://api.open-meteo.com/v1/forecast?latitude={lat:.4f}&longitude={lon:.4f}"
+        "&current=temperature_2m,apparent_temperature,relative_humidity_2m,wind_speed_10m,weather_code,is_day"
+        "&timezone=auto"
+    )
+    report = safe_https_json(forecast_url)
+    current = report.get("current") if report and isinstance(report.get("current"), dict) else None
+    if not current:
+        existing = load_cached_weather(city_override)
+        if existing:
+            return existing
+        return {
+            "city": city_name or "București",
+            "tempC": 15,
+            "feelsLikeC": 15,
+            "humidity": 55,
+            "windKmh": 8,
+            "weatherCode": 0,
+            "isDay": 1,
+            "icon": "",
+            "conditionKey": "weather.clear",
+            "updatedAt": 0,
+        }
+
+    w_code = int(current.get("weather_code") or 0)
+    is_day = int(current.get("is_day") if current.get("is_day") is not None else 1)
+    icon, cond_key = weather_icon_and_key(w_code, is_day)
+
+    payload = {
+        "configuredCity": city_override,
+        "city": city_name or "București",
+        "tempC": int(round(float(current.get("temperature_2m") or 0))),
+        "feelsLikeC": int(round(float(current.get("apparent_temperature") or 0))),
+        "humidity": int(round(float(current.get("relative_humidity_2m") or 0))),
+        "windKmh": int(round(float(current.get("wind_speed_10m") or 0))),
+        "weatherCode": w_code,
+        "isDay": is_day,
+        "icon": icon,
+        "conditionKey": cond_key,
+        "updatedAt": now_sec,
+    }
+    try:
+        atomic_write_json(weather_cache_file_path(), payload, mode=0o600)
+    except Exception:
+        pass
+    return payload
+
+
+PORT_LABELS: Dict[int, str] = {
+    21: "FTP",
+    22: "SSH",
+    23: "TELNET",
+    25: "SMTP",
+    53: "DNS",
+    80: "HTTP",
+    443: "HTTPS",
+    445: "SMB",
+    1433: "MSSQL",
+    3306: "MYSQL",
+    3389: "RDP",
+    5900: "VNC",
+    8000: "HTTP-ALT",
+    8080: "HTTP-PROXY",
+    8443: "HTTPS-ALT",
+}
+
+
+def inspect_local_active_sockets() -> Tuple[int, List[str], List[str]]:
+    """Returns count of established external TCP sockets, list of remote IPs, and formatted socket samples."""
+    remote_ips: List[str] = []
+    samples: List[str] = []
+    try:
+        proc = subprocess.run(
+            ["ss", "-tnH", "state", "established"],
+            capture_output=True,
+            text=True,
+            timeout=1.0,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout:
+            for line in proc.stdout.splitlines()[:128]:
+                parts = line.split()
+                if len(parts) >= 4:
+                    peer = parts[3]
+                    port_str = ""
+                    if peer.startswith("[") and "]:" in peer:
+                        ip_part = peer[1 : peer.rfind("]:")]
+                        port_str = peer[peer.rfind("]:") + 2 :]
+                    elif ":" in peer:
+                        ip_part, port_str = peer.rsplit(":", 1)
+                    else:
+                        ip_part = peer
+                    if ip_part and not ip_part.startswith(("127.", "::1", "0.0.0.0")):
+                        clean_ip = sanitize_text(ip_part, 45)
+                        remote_ips.append(clean_ip)
+                        if len(samples) < 8:
+                            try:
+                                p_num = int(port_str)
+                            except ValueError:
+                                p_num = 0
+                            proto = PORT_LABELS.get(p_num, f"TCP/{p_num}" if p_num else "TCP")
+                            sample_entry = sanitize_text(f"{clean_ip}:{port_str} [{proto}]", 48)
+                            if sample_entry not in samples:
+                                samples.append(sample_entry)
+    except Exception:
+        pass
+    return (len(remote_ips), remote_ips, samples)
+
+
+def load_cached_threat_intel() -> Optional[Dict[str, Any]]:
+    cached = load_json_file(threat_cache_file_path())
+    if not cached or not isinstance(cached, dict):
+        return None
+    advisories_raw = cached.get("advisories")
+    advisories: List[Dict[str, str]] = []
+    if isinstance(advisories_raw, list):
+        for item in advisories_raw[:8]:
+            if isinstance(item, dict):
+                advisories.append(
+                    {
+                        "id": sanitize_text(item.get("id") or "CVE-PENDING", 24),
+                        "severity": sanitize_text(item.get("severity") or "HIGH", 12).upper(),
+                        "summary": sanitize_text(item.get("summary") or "", 76),
+                    }
+                )
+    top_ports_raw = cached.get("topPorts")
+    top_ports: List[Dict[str, Any]] = []
+    if isinstance(top_ports_raw, list):
+        for tp in top_ports_raw[:8]:
+            if isinstance(tp, dict):
+                top_ports.append(
+                    {
+                        "port": max(1, min(65535, int(tp.get("port") or 22))),
+                        "service": sanitize_text(tp.get("service") or "TCP", 16),
+                        "records": max(0, int(tp.get("records") or 0)),
+                        "sources": max(0, int(tp.get("sources") or 0)),
+                    }
+                )
+    sock_samples_raw = cached.get("socketSamples")
+    sock_samples: List[str] = []
+    if isinstance(sock_samples_raw, list):
+        for s in sock_samples_raw[:8]:
+            sock_samples.append(sanitize_text(s, 48))
+
+    c2_ips_raw = cached.get("c2Ips")
+    c2_ips_list: List[str] = []
+    if isinstance(c2_ips_raw, list):
+        for ip_item in c2_ips_raw[:200]:
+            if isinstance(ip_item, str) and ip_item:
+                c2_ips_list.append(sanitize_text(ip_item, 45))
+
+    feeds_raw = cached.get("feeds") if isinstance(cached.get("feeds"), dict) else {}
+    status_val = sanitize_text(cached.get("status") or "offline", 8).lower()
+    if status_val not in ("live", "partial", "offline"):
+        status_val = "offline"
+    return {
+        "status": status_val,
+        "feeds": {k: bool(feeds_raw.get(k, False)) for k in ("sans", "github", "feodo")},
+        "infocon": sanitize_text(cached.get("infocon") or "unknown", 12).lower(),
+        "c2Count": max(0, min(9999, int(cached.get("c2Count") or 0))),
+        "c2Sample": sanitize_text(cached.get("c2Sample") or "", 64),
+        "c2Matches": max(0, min(999, int(cached.get("c2Matches") or 0))),
+        "c2Ips": c2_ips_list,
+        "activeSockets": max(0, min(9999, int(cached.get("activeSockets") or 0))),
+        "socketSamples": sock_samples,
+        "topPorts": top_ports,
+        "advisories": advisories,
+        "updatedAt": int(cached.get("updatedAt") or 0),
+    }
+
+
+def fetch_and_cache_threat_intel(force: bool = False) -> Dict[str, Any]:
+    """
+    Fetches live cybersecurity threat intelligence over HTTPS:
+    1. SANS Internet Storm Center (ISC) Global InfoCon status + Top Attacked Ports worldwide.
+    2. Live Global CVE Security Advisories from GitHub Security Advisories API.
+    3. Live Botnet Command & Control (C2) IP blocklist from abuse.ch Feodo Tracker,
+       cross-checked against active local TCP connections.
+    """
+    now_sec = int(time.time())
+    if not force:
+        cached = load_cached_threat_intel()
+        fresh = False
+        if cached:
+            ttl = 900 if cached.get("status") in ("live", "partial") else 120
+            fresh = (now_sec - int(cached.get("updatedAt", 0))) < ttl
+        if fresh:
+            sock_count, remote_ips, sock_samples = inspect_local_active_sockets()
+            cached["activeSockets"] = sock_count
+            cached["socketSamples"] = sock_samples
+            cached_c2_set = set(cached.get("c2Ips") or [])
+            if cached_c2_set:
+                cached["c2Matches"] = sum(1 for ip in remote_ips if ip in cached_c2_set)
+            return cached
+
+    # 1. SANS ISC InfoCon & Top Attacked Ports Worldwide
+    infocon = "unknown"
+    sans_ok = False
+    sans = safe_https_json("https://isc.sans.edu/api/infocon?json", timeout=2.2, max_bytes=4096)
+    if sans and isinstance(sans.get("status"), str):
+        st = sanitize_text(sans["status"], 12).lower()
+        if st in ("green", "yellow", "orange", "red"):
+            infocon = st
+            sans_ok = True
+
+    top_ports: List[Dict[str, Any]] = []
+    sans_ports = safe_https_json(
+        "https://isc.sans.edu/api/topports/records/6?json", timeout=2.5, max_bytes=16384
+    )
+    if isinstance(sans_ports, dict):
+        for k in ("0", "1", "2", "3", "4", "5"):
+            row = sans_ports.get(k)
+            if isinstance(row, dict):
+                try:
+                    p_num = max(1, min(65535, int(row.get("targetport") or 22)))
+                    recs = max(0, int(row.get("records") or 0))
+                    srcs = max(0, int(row.get("sources") or 0))
+                    svc = PORT_LABELS.get(p_num, f"PORT-{p_num}")
+                    top_ports.append(
+                        {"port": p_num, "service": svc, "records": recs, "sources": srcs}
+                    )
+                    sans_ok = True
+                except (TypeError, ValueError):
+                    pass
+    # Fara date inventate: daca feed-ul n-a raspuns, lista ramane goala (UI afiseaza "offline").
+
+    # 2. Live CVE Security Advisories
+    advisories: List[Dict[str, str]] = []
+    gh_ok = False
+    gh_adv = safe_https_json_any(
+        "https://api.github.com/advisories?per_page=6&type=reviewed", timeout=2.8, max_bytes=131072
+    )
+    if isinstance(gh_adv, list):
+        gh_ok = True
+        for entry in gh_adv[:6]:
+            if not isinstance(entry, dict):
+                continue
+            cve_id = sanitize_text(entry.get("cve_id") or entry.get("ghsa_id") or "GHSA-ADV", 24)
+            sev = sanitize_text(entry.get("severity") or "high", 12).upper()
+            if sev not in ("CRITICAL", "HIGH", "MEDIUM", "LOW"):
+                sev = "HIGH"
+            summary = sanitize_text(entry.get("summary") or "Security vulnerability advisory", 76)
+            advisories.append({"id": cve_id, "severity": sev, "summary": summary})
+
+    # 3. Live Botnet C2 Blocklist (abuse.ch Feodo Tracker) + Local Socket Cross-Check
+    c2_ips: set = set()
+    c2_map: Dict[str, str] = {}
+    c2_sample = ""
+    feodo_ok = False
+    feodo = safe_https_json_any(
+        "https://feodotracker.abuse.ch/downloads/ipblocklist_recommended.json",
+        timeout=2.5,
+        max_bytes=65536,
+    )
+    if isinstance(feodo, list):
+        feodo_ok = True
+        for item in feodo[:200]:
+            if not isinstance(item, dict):
+                continue
+            ip_addr = sanitize_text(item.get("ip_address") or "", 40)
+            if ip_addr:
+                c2_ips.add(ip_addr)
+                malware = sanitize_text(item.get("malware") or "Botnet C2", 20)
+                port = int(item.get("port") or 443)
+                country = sanitize_text(item.get("country") or "XX", 6)
+                entry_label = f"{malware} ({ip_addr}:{port} [{country}])"
+                c2_map[ip_addr] = entry_label
+                if not c2_sample:
+                    c2_sample = entry_label
+
+    sock_count, remote_ips, sock_samples = inspect_local_active_sockets()
+    matched_ips = [ip for ip in remote_ips if ip in c2_ips]
+    c2_matches = len(matched_ips)
+    if matched_ips and matched_ips[0] in c2_map:
+        c2_sample = c2_map[matched_ips[0]]
+
+    if not advisories:
+        # Doar date REALE mai vechi din cache (marcate stale prin status), niciodata inventate.
+        existing = load_cached_threat_intel()
+        if existing and existing.get("advisories"):
+            advisories = existing["advisories"]
+
+    ok_count = sum(1 for f in (sans_ok, gh_ok, feodo_ok) if f)
+    status = "live" if ok_count == 3 else ("partial" if ok_count > 0 else "offline")
+    payload: Dict[str, Any] = {
+        "status": status,
+        "feeds": {"sans": sans_ok, "github": gh_ok, "feodo": feodo_ok},
+        "infocon": infocon,
+        "c2Count": len(c2_ips),
+        "c2Sample": c2_sample,
+        "c2Matches": c2_matches,
+        "c2Ips": sorted(list(c2_ips))[:200],
+        "activeSockets": sock_count,
+        "socketSamples": sock_samples,
+        "topPorts": top_ports,
+        "advisories": advisories,
+        "updatedAt": now_sec,
+    }
+    try:
+        atomic_write_json(threat_cache_file_path(), payload, mode=0o600)
+    except Exception:
+        pass
+    return payload
+
+
+def collect_system_telemetry() -> Dict[str, Any]:
+    """
+    Collects fast, zero-overhead real-time hardware telemetry directly from /proc and /sys:
+    - CPU load %, frequency (GHz), temperature (°C), cores, model name
+    - RAM & Swap usage (GB and %), DDR5 SPD temperature (°C)
+    - GPU usage (%) and temperature (°C)
+    - NVMe SSD root usage (GB and %) and temperature (°C)
+    - Cooling fan speed (RPM), battery capacity & status, system uptime & load average
+    """
+    cpu_cores = os.cpu_count() or 1
+    cpu_model = "CPU"
+    try:
+        with open("/proc/cpuinfo", "r", encoding="utf-8") as fh:
+            for line in fh:
+                if line.lower().startswith("model name"):
+                    raw_m = line.split(":", 1)[1].strip()
+                    for suffix in ("with Radeon Graphics", "with Radeon(TM) Graphics"):
+                        if suffix in raw_m:
+                            raw_m = raw_m.replace(suffix, "").strip()
+                    cpu_model = sanitize_text(raw_m, 36)
+                    break
+    except Exception:
+        pass
+
+    # Load average & fallback CPU %
+    load_1m = 0.0
+    try:
+        with open("/proc/loadavg", "r", encoding="utf-8") as fh:
+            load_1m = round(float(fh.read().split()[0]), 2)
+    except Exception:
+        pass
+
+    # Real-time CPU usage % via /proc/stat delta
+    cpu_pct = max(1, min(100, int(round((load_1m / max(1, cpu_cores)) * 100))))
+    try:
+        with open("/proc/stat", "r", encoding="utf-8") as fh:
+            first = fh.readline().split()
+        if first and first[0] == "cpu" and len(first) >= 5:
+            vals = [int(x) for x in first[1:9]]
+            idle_all = vals[3] + (vals[4] if len(vals) > 4 else 0)
+            total_all = sum(vals)
+            rt_dir = os.environ.get("XDG_RUNTIME_DIR") or "/tmp"
+            stat_cache = os.path.join(rt_dir, "proximity-lock-cpu.stat")
+            prev_total, prev_idle = 0, 0
+            if os.path.exists(stat_cache):
+                try:
+                    with open(stat_cache, "r", encoding="utf-8") as sf:
+                        p = sf.read().split()
+                        if len(p) >= 2:
+                            prev_total, prev_idle = int(p[0]), int(p[1])
+                except Exception:
+                    pass
+            try:
+                with open(stat_cache, "w", encoding="utf-8") as sf:
+                    sf.write(f"{total_all} {idle_all}\n")
+            except Exception:
+                pass
+            dt = total_all - prev_total
+            di = idle_all - prev_idle
+            if prev_total > 0 and dt > 0:
+                cpu_pct = max(1, min(100, int(round(((dt - di) / dt) * 100))))
+    except Exception:
+        pass
+
+    # CPU Frequency (GHz)
+    cpu_freq_ghz = 0.0
+    try:
+        freqs: List[int] = []
+        for idx in range(min(32, cpu_cores)):
+            p = f"/sys/devices/system/cpu/cpu{idx}/cpufreq/scaling_cur_freq"
+            if os.path.exists(p):
+                with open(p, "r", encoding="utf-8") as fh:
+                    freqs.append(int(fh.read().strip()))
+        if freqs:
+            cpu_freq_ghz = round(max(freqs) / 1000000.0, 2)
+    except Exception:
+        pass
+
+    # Temperatures & Fans from /sys/class/hwmon
+    cpu_temp_c = 0
+    gpu_temp_c = 0
+    nvme_temp_c = 0
+    ram_temp_c = 0
+    fan_rpm = 0
+    try:
+        hwmon_root = "/sys/class/hwmon"
+        if os.path.isdir(hwmon_root):
+            for entry in os.listdir(hwmon_root):
+                hdir = os.path.join(hwmon_root, entry)
+                name_file = os.path.join(hdir, "name")
+                if not os.path.isfile(name_file):
+                    continue
+                with open(name_file, "r", encoding="utf-8") as nf:
+                    hname = nf.read().strip().lower()
+                t1_file = os.path.join(hdir, "temp1_input")
+                t1_val = 0
+                if os.path.isfile(t1_file):
+                    try:
+                        with open(t1_file, "r", encoding="utf-8") as tf:
+                            t1_val = int(round(int(tf.read().strip()) / 1000.0))
+                    except Exception:
+                        pass
+                if hname in ("k10temp", "coretemp", "cpu_thermal", "zenpower") and t1_val > 0:
+                    cpu_temp_c = max(cpu_temp_c, t1_val)
+                elif hname == "acpitz" and cpu_temp_c == 0 and t1_val > 0:
+                    cpu_temp_c = t1_val
+                elif hname in ("amdgpu", "nouveau", "i915", "xe") and t1_val > 0:
+                    gpu_temp_c = max(gpu_temp_c, t1_val)
+                elif hname == "nvme" and t1_val > 0:
+                    nvme_temp_c = max(nvme_temp_c, t1_val)
+                elif hname.startswith("spd5118") and t1_val > 0:
+                    ram_temp_c = max(ram_temp_c, t1_val)
+
+                for f_idx in (1, 2, 3):
+                    f_file = os.path.join(hdir, f"fan{f_idx}_input")
+                    if os.path.isfile(f_file):
+                        try:
+                            with open(f_file, "r", encoding="utf-8") as ff:
+                                fan_rpm = max(fan_rpm, int(ff.read().strip()))
+                        except Exception:
+                            pass
+    except Exception:
+        pass
+
+    # GPU busy percent
+    gpu_pct = 0
+    try:
+        drm_root = "/sys/class/drm"
+        if os.path.isdir(drm_root):
+            for d_entry in os.listdir(drm_root):
+                if not d_entry.startswith("card") or "-" in d_entry:
+                    continue
+                busy_file = os.path.join(drm_root, d_entry, "device", "gpu_busy_percent")
+                if os.path.isfile(busy_file):
+                    with open(busy_file, "r", encoding="utf-8") as bf:
+                        gpu_pct = max(gpu_pct, max(0, min(100, int(bf.read().strip()))))
+    except Exception:
+        pass
+
+    # RAM & Swap from /proc/meminfo
+    ram_total_gb = 16.0
+    ram_used_gb = 4.0
+    ram_pct = 25
+    swap_used_gb = 0.0
+    try:
+        mem_info: Dict[str, int] = {}
+        with open("/proc/meminfo", "r", encoding="utf-8") as mf:
+            for line in mf:
+                if ":" in line:
+                    k, v = line.split(":", 1)
+                    parts = v.strip().split()
+                    if parts:
+                        mem_info[k.strip()] = int(parts[0])
+        m_total = mem_info.get("MemTotal", 0)
+        m_avail = mem_info.get("MemAvailable", 0)
+        if m_total > 0:
+            m_used = max(0, m_total - m_avail)
+            ram_total_gb = round(m_total / 1048576.0, 1)
+            ram_used_gb = round(m_used / 1048576.0, 1)
+            ram_pct = max(1, min(100, int(round((m_used / m_total) * 100))))
+        s_total = mem_info.get("SwapTotal", 0)
+        s_free = mem_info.get("SwapFree", 0)
+        if s_total > 0:
+            swap_used_gb = round(max(0, s_total - s_free) / 1048576.0, 1)
+    except Exception:
+        pass
+
+    # Root NVMe Disk Usage
+    disk_total_gb = 0
+    disk_used_gb = 0
+    disk_pct = 0
+    try:
+        st = os.statvfs("/")
+        total_b = st.f_blocks * st.f_frsize
+        avail_b = st.f_bavail * st.f_frsize
+        used_b = max(0, total_b - (st.f_bfree * st.f_frsize))
+        if total_b > 0:
+            disk_total_gb = int(round(total_b / (1024**3)))
+            disk_used_gb = int(round(used_b / (1024**3)))
+            disk_pct = max(1, min(100, int(round((used_b / (used_b + avail_b)) * 100))))
+    except Exception:
+        pass
+
+    # Battery & AC status
+    bat_pct = -1
+    bat_status = "AC"
+    try:
+        ps_root = "/sys/class/power_supply"
+        if os.path.isdir(ps_root):
+            for p_entry in sorted(os.listdir(ps_root)):
+                if p_entry.upper().startswith("BAT"):
+                    cap_f = os.path.join(ps_root, p_entry, "capacity")
+                    st_f = os.path.join(ps_root, p_entry, "status")
+                    if os.path.isfile(cap_f):
+                        with open(cap_f, "r", encoding="utf-8") as cf:
+                            bat_pct = max(0, min(100, int(cf.read().strip())))
+                    if os.path.isfile(st_f):
+                        with open(st_f, "r", encoding="utf-8") as sf:
+                            bat_status = sanitize_text(sf.read().strip(), 16)
+                    break
+    except Exception:
+        pass
+
+    # Uptime
+    uptime_str = "0h 0m"
+    try:
+        with open("/proc/uptime", "r", encoding="utf-8") as uf:
+            up_sec = int(float(uf.read().split()[0]))
+        days = up_sec // 86400
+        hours = (up_sec % 86400) // 3600
+        mins = (up_sec % 3600) // 60
+        if days > 0:
+            uptime_str = f"{days}d {hours}h {mins}m"
+        else:
+            uptime_str = f"{hours}h {mins}m"
+    except Exception:
+        pass
+
+    return {
+        "cpuModel": cpu_model,
+        "cpuCores": cpu_cores,
+        "cpuPercent": cpu_pct,
+        "cpuFreqGhz": cpu_freq_ghz,
+        "cpuTempC": cpu_temp_c,
+        "ramUsedGb": ram_used_gb,
+        "ramTotalGb": ram_total_gb,
+        "ramPercent": ram_pct,
+        "ramTempC": ram_temp_c,
+        "swapUsedGb": swap_used_gb,
+        "gpuPercent": gpu_pct,
+        "gpuTempC": gpu_temp_c,
+        "diskUsedGb": disk_used_gb,
+        "diskTotalGb": disk_total_gb,
+        "diskPercent": disk_pct,
+        "nvmeTempC": nvme_temp_c,
+        "fanRpm": fan_rpm,
+        "batteryPercent": bat_pct,
+        "batteryStatus": bat_status,
+        "uptime": uptime_str,
+        "loadAvg": load_1m,
+    }
+
+
+def collect_fido2_status() -> Dict[str, Any]:
+    """
+    Detects FIDO2/U2F hardware authenticator presence and PAM/credential configuration
+    using zero-latency sysfs HID report descriptor inspection (Usage Page 0xF1D0)
+    so it never blocks or interferes with active pam_u2f sessions on /dev/hidraw*.
+    """
+    pam_configured = os.path.isfile("/etc/pam.d/omarchy-lock-fido2")
+    user = os.environ.get("USER") or os.environ.get("LOGNAME") or ""
+    if not user:
+        try:
+            import pwd
+            user = pwd.getpwuid(os.getuid()).pw_name
+        except Exception:
+            user = ""
+
+    enrolled = False
+    cred_count = 0
+    has_presence_only = False
+    fido_map_path = os.environ.get("PROXIMITY_LOCK_FIDO2_FILE") or "/etc/fido2/fido2"
+    if user and os.path.isfile(fido_map_path):
+        try:
+            with open(fido_map_path, "r", encoding="utf-8") as fh:
+                for line in fh:
+                    s = line.strip()
+                    if not s or s.startswith("#"):
+                        continue
+                    if s.startswith(f"{user}:"):
+                        parts = [p for p in s.split(":")[1:] if p.strip()]
+                        if parts:
+                            enrolled = True
+                            cred_count = len(parts)
+                            has_presence_only = any(
+                                ("+presence" in p and "+pin" not in p) for p in parts
+                            )
+                        break
+        except Exception:
+            pass
+
+    present = False
+    device_name = ""
+    vendor_product = ""
+    device_path = ""
+    fallback_match = None
+    hidraw_root = "/sys/class/hidraw"
+    try:
+        if os.path.isdir(hidraw_root):
+            for entry in sorted(os.listdir(hidraw_root)):
+                if not entry.startswith("hidraw"):
+                    continue
+                hdir = os.path.join(hidraw_root, entry, "device")
+                rd_file = os.path.join(hdir, "report_descriptor")
+                ue_file = os.path.join(hdir, "uevent")
+                is_fido_desc = False
+                if os.path.isfile(rd_file):
+                    try:
+                        with open(rd_file, "rb") as rf:
+                            rd_bytes = rf.read(4096)
+                        # Standard FIDO Alliance Usage Page 0xF1D0 (\x06\xd0\xf1)
+                        if b"\x06\xd0\xf1" in rd_bytes:
+                            is_fido_desc = True
+                    except Exception:
+                        pass
+
+                hid_name = ""
+                hid_id = ""
+                if os.path.isfile(ue_file):
+                    try:
+                        with open(ue_file, "r", encoding="utf-8", errors="replace") as uf:
+                            for uline in uf:
+                                if uline.startswith("HID_NAME="):
+                                    hid_name = sanitize_text(uline.split("=", 1)[1], 48)
+                                elif uline.startswith("HID_ID="):
+                                    hid_id = sanitize_text(uline.split("=", 1)[1], 32)
+                    except Exception:
+                        pass
+
+                vp = ""
+                if hid_id:
+                    id_parts = hid_id.split(":")
+                    if len(id_parts) >= 3:
+                        vid = id_parts[1][-4:].lower()
+                        pid = id_parts[2][-4:].lower()
+                        vp = f"{vid}:{pid}"
+
+                if is_fido_desc:
+                    present = True
+                    device_name = hid_name or "FIDO2 Security Key"
+                    device_path = f"/dev/{entry}"
+                    vendor_product = vp
+                    break
+
+                if fallback_match is None and hid_name:
+                    low_n = hid_name.lower()
+                    if any(k in low_n for k in ("fido", "u2f", "yubikey", "solokey", "nitrokey", "token2")):
+                        fallback_match = (hid_name, f"/dev/{entry}", vp)
+
+            if not present and fallback_match is not None:
+                present = True
+                device_name, device_path, vendor_product = fallback_match
+    except Exception:
+        pass
+
+    return {
+        "present": present,
+        "deviceName": device_name,
+        "vendorProduct": vendor_product,
+        "devicePath": device_path,
+        "pamConfigured": pam_configured,
+        "enrolled": enrolled,
+        "credentialCount": cred_count,
+        "hasPresenceOnly": has_presence_only,
+        "configured": bool(pam_configured and enrolled),
+    }
+
+
+def compute_device_fingerprint(
+    address: str,
+    address_type: str,
+    modalias: str,
+    device_class: int,
+    uuids: List[str],
+) -> str:
+    """
+    Computes a deterministic SHA-256 identity fingerprint for a paired Bluetooth device.
+    We include Address, AddressType, Modalias, and stable standard 16/32-bit Bluetooth service
+    UUIDs (`0000xxxx-0000-1000-8000-00805f9b34fb`) so dynamic ephemeral vendor UUIDs do not
+    cause false mismatches across reboots.
+    """
+    norm_addr = normalize_mac(address)
+    norm_type = str(address_type or "public").strip().lower()
+    norm_modalias = str(modalias or "").strip().lower()
+    stable_uuids = sorted(
+        {
+            u.strip().lower()
+            for u in (uuids or [])
+            if u and u.strip().lower().endswith("-0000-1000-8000-00805f9b34fb")
+        }
+    )
+    payload = "|".join(
+        [
+            "omalock-v1",
+            norm_addr,
+            norm_type,
+            norm_modalias,
+            str(int(device_class or 0)),
+            ",".join(stable_uuids[:16]),
+        ]
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:24]
+
+
+def get_bluez_managed_objects() -> Dict[str, Dict[str, Dict[str, Any]]]:
+    """
+    Queries org.bluez ObjectManager.GetManagedObjects via busctl --json=short.
+    Returns a dictionary mapping object_path -> interface_name -> properties.
+    """
+    try:
+        proc = subprocess.run(
+            [
+                "busctl",
+                "--system",
+                "--json=short",
+                "call",
+                "org.bluez",
+                "/",
+                "org.freedesktop.DBus.ObjectManager",
+                "GetManagedObjects",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=2.5,
+            check=False,
+        )
+        if proc.returncode != 0 or not proc.stdout.strip():
+            return {}
+        parsed = json.loads(proc.stdout)
+        data = parsed.get("data")
+        if not data or not isinstance(data, list) or not isinstance(data[0], dict):
+            return {}
+        raw_objects = data[0]
+        result: Dict[str, Dict[str, Dict[str, Any]]] = {}
+        for obj_path, ifaces in raw_objects.items():
+            if not isinstance(ifaces, dict):
+                continue
+            clean_ifaces: Dict[str, Dict[str, Any]] = {}
+            for iface_name, props in ifaces.items():
+                if not isinstance(props, dict):
+                    continue
+                clean_props: Dict[str, Any] = {}
+                for prop_name, variant in props.items():
+                    if isinstance(variant, dict) and "data" in variant:
+                        clean_props[prop_name] = variant["data"]
+                    else:
+                        clean_props[prop_name] = variant
+                clean_ifaces[iface_name] = clean_props
+            result[obj_path] = clean_ifaces
+        return result
+    except Exception:
+        return {}
+
+
+def probe_l2cap_reachability(mac: str, timeout: float = 0.70) -> Tuple[bool, float]:
+    """
+    Touches the connected Bluetooth device on L2CAP PSM 1 (SDP) to wake the ACL link
+    out of Sniff mode so the controller measures fresh hardware RSSI on a live packet,
+    and detects when the phone has walked out of radio range before BlueZ's 20-second
+    Link Supervision Timeout expires.
+    """
+    norm = normalize_mac(mac)
+    if not norm:
+        return (False, 0.0)
+    s = None
+    t0 = time.time()
+    reachable = True
+    try:
+        s = socket.socket(socket.AF_BLUETOOTH, socket.SOCK_SEQPACKET, socket.BTPROTO_L2CAP)
+        s.settimeout(timeout)
+        s.connect((norm, 1))
+    except OSError as e:
+        # Only true radio timeouts / host down indicate the phone is out of radio range
+        if isinstance(e, TimeoutError) or getattr(e, "errno", None) in (110, 112, 113):
+            reachable = False
+    except Exception:
+        pass
+    finally:
+        if s is not None:
+            try:
+                s.close()
+            except OSError:
+                pass
+    rtt_ms = round((time.time() - t0) * 1000.0, 1)
+    return (reachable, rtt_ms)
+
+
+def query_hci_security_and_rssi(mac: str, adapter_index: int = 0) -> Dict[str, Any]:
+    """
+    Queries the Linux kernel HCI layer directly using an unprivileged AF_BLUETOOTH HCI socket:
+    - Checks HCIGETCONNINFO for ACL_LINK (1) and LE_LINK (0x80).
+    - Reads handle, state, and link_mode bits (HCI_LM_AUTH, HCI_LM_ENCRYPT, HCI_LM_SECURE).
+    - Queries HCIGETAUTHINFO for bonding/MITM auth_type.
+    - Wakes the BR/EDR link via a lightweight L2CAP SDP touch so HCI Read_RSSI is never stale.
+    - Sends HCI Read_RSSI (0x1405) on the active connection handle to obtain real-time RSSI.
+    """
+    info: Dict[str, Any] = {
+        "hciConnected": False,
+        "hciAuthenticated": False,
+        "hciEncrypted": False,
+        "hciSecure": False,
+        "hciHandle": -1,
+        "hciLinkType": "none",
+        "linkMode": 0,
+        "linkModeHex": "0x0000",
+        "authType": -1,
+        "hciRssi": None,
+        "l2capReachable": True,
+        "l2capRttMs": 0.0,
+    }
+    norm = normalize_mac(mac)
+    if not norm:
+        return info
+
+    lock_dir = os.environ.get("XDG_RUNTIME_DIR") or "/tmp"
+    lock_path = os.path.join(lock_dir, "proximity-lock-bt-hci.lock")
+    lock_fd = None
+    bdaddr = bytes(int(x, 16) for x in reversed(norm.split(":")))
+    sock = None
+    try:
+        try:
+            lock_fd = open(lock_path, "w")
+            fcntl.flock(lock_fd.fileno(), fcntl.LOCK_EX)
+        except OSError:
+            pass
+
+        sock = socket.socket(socket.AF_BLUETOOTH, socket.SOCK_RAW, socket.BTPROTO_HCI)
+        sock.settimeout(0.35)
+        sock.bind((adapter_index,))
+
+        for link_type, link_label in ((ACL_LINK, "BR/EDR"), (LE_LINK, "LE")):
+            try:
+                req = struct.pack("<6sBx16s", bdaddr, link_type, b"\x00" * 16)
+                res = fcntl.ioctl(sock.fileno(), HCIGETCONNINFO, req)
+                _bd, _rtype, handle, _cbd, _ctype, _out, state, link_mode = struct.unpack(
+                    "<6sBxH6sBBHI", res
+                )
+                if state == BT_CONNECTED:
+                    info["hciConnected"] = True
+                    info["hciHandle"] = int(handle)
+                    info["hciLinkType"] = link_label
+                    info["linkMode"] = int(link_mode)
+                    info["linkModeHex"] = f"0x{link_mode:04x}"
+                    info["hciAuthenticated"] = bool(link_mode & HCI_LM_AUTH)
+                    info["hciEncrypted"] = bool(link_mode & HCI_LM_ENCRYPT)
+                    info["hciSecure"] = bool(link_mode & HCI_LM_SECURE)
+                    break
+            except OSError:
+                continue
+
+        if info["hciConnected"]:
+            try:
+                auth_req = struct.pack("<6sB", bdaddr, 0)
+                auth_res = fcntl.ioctl(sock.fileno(), HCIGETAUTHINFO, auth_req)
+                _bd, auth_type = struct.unpack("<6sB", auth_res)
+                info["authType"] = int(auth_type)
+            except OSError:
+                pass
+
+            if info["hciLinkType"] == "BR/EDR":
+                reachable, rtt_ms = probe_l2cap_reachability(norm)
+                info["l2capReachable"] = reachable
+                info["l2capRttMs"] = rtt_ms
+
+            # Read live RSSI via OGF_STATUS_PARAM (0x05) | OCF_READ_RSSI (0x0005) => 0x1405
+            handle = info["hciHandle"]
+            if handle >= 0:
+                try:
+                    flt = struct.pack("<IIIH2x", 1 << 4, 1 << 14, 0, 0x1405)
+                    sock.setsockopt(SOL_HCI, HCI_FILTER, flt)
+                    cmd = struct.pack("<BHBH", 0x01, 0x1405, 2, handle)
+                    sock.send(cmd)
+                    for _ in range(4):
+                        pkt = sock.recv(255)
+                        if len(pkt) >= 10 and pkt[0] == 0x04 and pkt[1] == 0x0E:
+                            opcode = struct.unpack("<H", pkt[4:6])[0]
+                            if opcode == 0x1405:
+                                status, rhandle, rssi = struct.unpack("<BHb", pkt[6:10])
+                                if status == 0 and rhandle == handle:
+                                    info["hciRssi"] = int(rssi)
+                                break
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+        if lock_fd is not None:
+            try:
+                fcntl.flock(lock_fd.fileno(), fcntl.LOCK_UN)
+                lock_fd.close()
+            except OSError:
+                pass
+
+    return info
+
+
+def normalize_rssi_metrics(
+    hci_rssi: Optional[int],
+    dbus_rssi: Optional[int],
+    link_type: str,
+    l2cap_reachable: bool = True,
+) -> Dict[str, Any]:
+    """
+    Converts raw RSSI from HCI or BlueZ D-Bus into a unified Signal Quality (0..100%)
+    and proximity zone ("near", "medium", "far", "very_far").
+
+    Note on Bluetooth specification:
+    - Classic BR/EDR HCI Read_RSSI returns dB relative to the Golden Receive Power Range
+      (typically -30..+20 dB, where 0 dB is inside the golden range, -2 dB is right beside
+      the PC, -8 dB is a few meters away, -15 dB is far, and <= -20 dB is on the verge of drop).
+    - BLE or D-Bus Inquiry RSSI returns absolute dBm (typically -35 dBm to -95 dBm).
+    """
+    if not l2cap_reachable:
+        return {
+            "rawRssi": hci_rssi if hci_rssi is not None else -22,
+            "rssiUnit": "dB",
+            "rssiScale": "unreachable",
+            "signalPercent": 10,
+            "proximityZone": "very_far",
+            "rssiKnown": True,
+        }
+
+    raw = hci_rssi if hci_rssi is not None else dbus_rssi
+    if raw is None:
+        # Fail-closed: fara masurare nu stim distanta, deci NU putem pretinde "aproape".
+        # (inainte: 80% / "near", ceea ce permitea deblocarea cu semnal necunoscut)
+        return {
+            "rawRssi": None,
+            "rssiUnit": "dB",
+            "rssiScale": "unknown",
+            "signalPercent": 0,
+            "proximityZone": "unknown",
+            "rssiKnown": False,
+        }
+
+    val = int(raw)
+    if val > -32 and link_type != "LE":
+        # Golden Receive Power Range relative scale (dB)
+        # 0 or positive -> 100%, -2 -> 94%, -6 -> 78%, -10 -> 60%, -15 -> 38%, -22 -> 10%
+        if val >= 0:
+            pct = 100
+        else:
+            pct = max(5, min(99, int(round(100 + val * 4.2))))
+        if val >= -4:
+            zone = "near"
+        elif val >= -10:
+            zone = "medium"
+        elif val >= -16:
+            zone = "far"
+        else:
+            zone = "very_far"
+        return {
+            "rawRssi": val,
+            "rssiUnit": "dB",
+            "rssiScale": "golden_db",
+            "signalPercent": pct,
+            "proximityZone": zone,
+            "rssiKnown": True,
+        }
+    else:
+        # Absolute dBm scale (-35 dBm .. -95 dBm)
+        pct = max(5, min(100, int(round((val + 95) * (100.0 / 55.0)))))
+        if val >= -60:
+            zone = "near"
+        elif val >= -72:
+            zone = "medium"
+        elif val >= -82:
+            zone = "far"
+        else:
+            zone = "very_far"
+        return {
+            "rawRssi": val,
+            "rssiUnit": "dBm",
+            "rssiScale": "absolute_dbm",
+            "signalPercent": pct,
+            "proximityZone": zone,
+            "rssiKnown": True,
+        }
+
+
+def zone_rank(zone: str) -> int:
+    ranks = {
+        "near": 3,
+        "medium": 2,
+        "far": 1,
+        "very_far": 0,
+        "disconnected": -1,
+    }
+    return ranks.get(zone, 0)
+
+
+def collect_status() -> Dict[str, Any]:
+    objects = get_bluez_managed_objects()
+    enrolled = load_json_file(device_file_path())
+    settings = load_settings()
+
+    adapter_present = False
+    adapter_powered = False
+    adapter_address = ""
+    adapter_index = 0
+
+    for path, ifaces in objects.items():
+        adapter = ifaces.get("org.bluez.Adapter1")
+        if adapter:
+            adapter_present = True
+            adapter_powered = bool(adapter.get("Powered", False))
+            adapter_address = str(adapter.get("Address", ""))
+            m = re.search(r"hci(\d+)$", path)
+            if m:
+                adapter_index = int(m.group(1))
+            break
+
+    enrolled_mac = normalize_mac(enrolled.get("address", "")) if enrolled else ""
+    paired_devices: List[Dict[str, Any]] = []
+    enrolled_dbus: Optional[Dict[str, Any]] = None
+    enrolled_path = ""
+
+    for path, ifaces in objects.items():
+        dev = ifaces.get("org.bluez.Device1")
+        if not dev:
+            continue
+        addr = normalize_mac(dev.get("Address", ""))
+        if not addr:
+            continue
+        paired = bool(dev.get("Paired", False))
+        bonded = bool(dev.get("Bonded", False))
+        trusted = bool(dev.get("Trusted", False))
+        connected = bool(dev.get("Connected", False))
+        name = str(dev.get("Alias") or dev.get("Name") or addr).strip()
+        icon = str(dev.get("Icon") or "bluetooth").strip()
+        addr_type = str(dev.get("AddressType") or "public").strip()
+        modalias = str(dev.get("Modalias") or "").strip()
+        dev_class = int(dev.get("Class") or 0)
+        uuids = [str(u) for u in (dev.get("UUIDs") or []) if u]
+        dbus_rssi = dev.get("RSSI")
+        dbus_rssi_int = int(dbus_rssi) if isinstance(dbus_rssi, (int, float)) else None
+
+        icon_low = icon.lower()
+        name_low = name.lower()
+        is_phone_like = (
+            icon_low in ("phone", "smartphone", "multimedia-player")
+            or ("phone" in name_low and "headphone" not in name_low and "microphone" not in name_low)
+            or "iphone" in name_low
+            or "galaxy" in name_low
+            or "pixel" in name_low
+            or "xiaomi" in name_low
+            or "redmi" in name_low
+            or "oneplus" in name_low
+            or "motorola" in name_low
+            or "nothing" in name_low
+            or "huawei" in name_low
+            or "oppo" in name_low
+            or "realme" in name_low
+            or ((dev_class & 0x1F00) >> 8) == 0x02  # Bluetooth Major Class: Phone (0x02)
+        )
+
+        item = {
+            "objectPath": path,
+            "address": addr,
+            "name": name[:64],
+            "icon": icon[:32],
+            "paired": paired,
+            "bonded": bonded,
+            "trusted": trusted,
+            "connected": connected,
+            "isPhoneLike": is_phone_like,
+            "addressType": addr_type,
+            "modalias": modalias[:64],
+            "deviceClass": dev_class,
+            "uuids": uuids,
+            "dbusRssi": dbus_rssi_int,
+            "fingerprint": compute_device_fingerprint(addr, addr_type, modalias, dev_class, uuids),
+        }
+
+        if paired or connected:
+            paired_devices.append(item)
+
+        if enrolled_mac and addr == enrolled_mac:
+            enrolled_dbus = item
+            enrolled_path = path
+
+    # Sort paired devices: phones first, then connected, then alphabetically
+    paired_devices.sort(
+        key=lambda d: (
+            0 if d["isPhoneLike"] else 1,
+            0 if d["connected"] else 1,
+            d["name"].lower(),
+        )
+    )
+
+    enrolled_status: Optional[Dict[str, Any]] = None
+    if enrolled and enrolled_mac:
+        expected_fp = str(enrolled.get("fingerprint") or "")
+        hci = (
+            query_hci_security_and_rssi(enrolled_mac, adapter_index)
+            if adapter_present and adapter_powered
+            else {
+                "hciConnected": False,
+                "hciAuthenticated": False,
+                "hciEncrypted": False,
+                "hciSecure": False,
+                "hciHandle": -1,
+                "hciLinkType": "none",
+                "linkMode": 0,
+                "linkModeHex": "0x0000",
+                "authType": -1,
+                "hciRssi": None,
+            }
+        )
+
+        dbus_connected = bool(enrolled_dbus and enrolled_dbus["connected"])
+        dbus_paired = bool(enrolled_dbus and enrolled_dbus["paired"])
+        dbus_bonded = bool(enrolled_dbus and enrolled_dbus["bonded"])
+        dbus_trusted = bool(enrolled_dbus and enrolled_dbus["trusted"])
+        current_fp = enrolled_dbus["fingerprint"] if enrolled_dbus else ""
+
+        # If Modalias or UUIDs weren't populated yet when enrolled or if they match
+        fp_matches = bool(current_fp and expected_fp and current_fp == expected_fp)
+        if not fp_matches and enrolled_dbus and expected_fp:
+            # Also check strict MAC + AddressType fallback if BlueZ lazily resolved UUIDs
+            enrolled_addr_type = str(enrolled.get("addressType") or "public").strip().lower()
+            if (
+                enrolled_dbus["address"] == enrolled_mac
+                and enrolled_dbus["addressType"].lower() == enrolled_addr_type
+                and dbus_paired
+                and dbus_bonded
+            ):
+                fp_matches = True
+
+        # Cryptographic verification requires:
+        # 1. BlueZ reports device is Paired & Connected
+        # 2. Kernel HCI reports active connection AND (HCI_LM_AUTH + HCI_LM_ENCRYPT) for BR/EDR,
+        #    or Bonded + Encrypted link
+        # 3. Profile fingerprint matches
+        crypto_verified = bool(
+            dbus_connected
+            and dbus_paired
+            and hci["hciConnected"]
+            and hci["hciAuthenticated"]
+            and hci["hciEncrypted"]
+            and fp_matches
+        )
+
+        rssi_metrics = (
+            normalize_rssi_metrics(
+                hci["hciRssi"],
+                enrolled_dbus["dbusRssi"] if enrolled_dbus else None,
+                hci["hciLinkType"],
+                bool(hci.get("l2capReachable", True)),
+            )
+            if dbus_connected and hci["hciConnected"]
+            else {
+                "rawRssi": None,
+                "rssiUnit": "dB",
+                "rssiScale": "unknown",
+                "signalPercent": 0,
+                "proximityZone": "disconnected",
+                "rssiKnown": False,
+            }
+        )
+
+        # Check if signal is strong enough for unlock and whether it triggers distance lock
+        min_unlock_zone = settings.get("unlockMinPreset", "far")
+        dist_lock_preset = settings.get("distancePreset", "far")
+        dist_lock_on = bool(settings.get("distanceLock", True))
+        sig_pct = int(rssi_metrics["signalPercent"])
+
+        base_unlock_min = 35
+        if min_unlock_zone == "near":
+            base_unlock_min = 70
+        elif min_unlock_zone == "medium":
+            base_unlock_min = 55
+
+        hyst_unlock_min = 0
+        if dist_lock_on:
+            if dist_lock_preset == "medium":
+                hyst_unlock_min = 64
+            elif dist_lock_preset == "very_far":
+                hyst_unlock_min = 32
+            else:
+                hyst_unlock_min = 48
+
+        rssi_known = bool(rssi_metrics.get("rssiKnown", False))
+        unlock_signal_ok = bool(
+            crypto_verified
+            and rssi_known
+            and hci.get("l2capReachable", True)
+            and sig_pct >= max(base_unlock_min, hyst_unlock_min)
+        )
+
+        distance_weak = False
+        if dist_lock_on and crypto_verified and rssi_known:
+            if dist_lock_preset == "medium":
+                distance_weak = sig_pct < 52
+            elif dist_lock_preset == "very_far":
+                distance_weak = sig_pct < 20
+            else:
+                distance_weak = sig_pct < 35
+
+        enrolled_status = {
+            "address": enrolled_mac,
+            "name": str(
+                (enrolled_dbus and enrolled_dbus["name"])
+                or enrolled.get("name")
+                or enrolled_mac
+            )[:64],
+            "icon": str(
+                (enrolled_dbus and enrolled_dbus["icon"])
+                or enrolled.get("icon")
+                or "phone"
+            )[:32],
+            "enrolledAt": str(enrolled.get("enrolledAt") or ""),
+            "expectedFingerprint": expected_fp,
+            "currentFingerprint": current_fp,
+            "fingerprintMatch": fp_matches,
+            "presentInBluez": enrolled_dbus is not None,
+            "objectPath": enrolled_path,
+            "connected": dbus_connected and hci["hciConnected"],
+            "paired": dbus_paired,
+            "bonded": dbus_bonded,
+            "trusted": dbus_trusted,
+            "hciConnected": hci["hciConnected"],
+            "hciAuthenticated": hci["hciAuthenticated"],
+            "hciEncrypted": hci["hciEncrypted"],
+            "hciSecure": hci["hciSecure"],
+            "hciHandle": hci["hciHandle"],
+            "hciLinkType": hci["hciLinkType"],
+            "linkModeHex": hci["linkModeHex"],
+            "authType": hci["authType"],
+            "l2capReachable": bool(hci.get("l2capReachable", True)),
+            "l2capRttMs": float(hci.get("l2capRttMs", 0.0)),
+            "cryptoVerified": crypto_verified,
+            "rawRssi": rssi_metrics["rawRssi"],
+            "rssiUnit": rssi_metrics["rssiUnit"],
+            "rssiScale": rssi_metrics["rssiScale"],
+            "signalPercent": rssi_metrics["signalPercent"],
+            "proximityZone": rssi_metrics["proximityZone"],
+            "rssiKnown": rssi_known,
+            "unlockSignalOk": unlock_signal_ok,
+            "distanceWeak": distance_weak,
+        }
+
+    return {
+        "timestamp": int(time.time() * 1000),
+        "adapter": {
+            "present": adapter_present,
+            "powered": adapter_powered,
+            "address": adapter_address,
+            "index": adapter_index,
+        },
+        "enrolled": enrolled_status,
+        "pairedDevices": paired_devices[:32],
+        "settings": settings,
+        "intruders": load_intruders(),
+        "weather": load_cached_weather(settings.get("weatherCity", "")),
+        "threatIntel": load_cached_threat_intel(),
+        "systemTelemetry": collect_system_telemetry(),
+        "fido2": collect_fido2_status(),
+    }
+
+
+def cmd_enroll(mac_arg: str) -> int:
+    mac = normalize_mac(mac_arg)
+    if not mac:
+        sys.stderr.write("Invalid MAC address format\n")
+        return 1
+
+    objects = get_bluez_managed_objects()
+    target_path = None
+    target_dev = None
+    for path, ifaces in objects.items():
+        dev = ifaces.get("org.bluez.Device1")
+        if not dev:
+            continue
+        if normalize_mac(dev.get("Address", "")) == mac:
+            target_path = path
+            target_dev = dev
+            break
+
+    if not target_dev or not target_path:
+        sys.stderr.write(f"Device {mac} not found in BlueZ\n")
+        return 1
+
+    if not bool(target_dev.get("Paired", False)):
+        sys.stderr.write(f"Device {mac} must be paired in Bluetooth settings first\n")
+        return 1
+
+    # Ensure Trusted = true in BlueZ so automatic reconnect works seamlessly
+    try:
+        subprocess.run(
+            [
+                "busctl",
+                "--system",
+                "set-property",
+                "org.bluez",
+                target_path,
+                "org.bluez.Device1",
+                "Trusted",
+                "b",
+                "true",
+            ],
+            capture_output=True,
+            timeout=2.0,
+            check=False,
+        )
+    except Exception:
+        pass
+
+    name = str(target_dev.get("Alias") or target_dev.get("Name") or mac).strip()[:64]
+    icon = str(target_dev.get("Icon") or "phone").strip()[:32]
+    addr_type = str(target_dev.get("AddressType") or "public").strip()
+    modalias = str(target_dev.get("Modalias") or "").strip()[:64]
+    dev_class = int(target_dev.get("Class") or 0)
+    uuids = [str(u) for u in (target_dev.get("UUIDs") or []) if u]
+    fp = compute_device_fingerprint(mac, addr_type, modalias, dev_class, uuids)
+
+    record = {
+        "version": 1,
+        "address": mac,
+        "name": name,
+        "icon": icon,
+        "addressType": addr_type,
+        "modalias": modalias,
+        "deviceClass": dev_class,
+        "fingerprint": fp,
+        "enrolledAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    }
+    atomic_write_json(device_file_path(), record, mode=0o600)
+    print(json.dumps(collect_status(), ensure_ascii=False))
+    return 0
+
+
+def cmd_unenroll() -> int:
+    path = device_file_path()
+    try:
+        if os.path.exists(path):
+            os.unlink(path)
+    except OSError as e:
+        sys.stderr.write(f"Failed to remove enrolled device: {e}\n")
+        return 1
+    print(json.dumps(collect_status(), ensure_ascii=False))
+    return 0
+
+
+def cmd_reconnect(mac_arg: Optional[str] = None) -> int:
+    enrolled = load_json_file(device_file_path())
+    mac = normalize_mac(mac_arg or (enrolled.get("address", "") if enrolled else ""))
+    if not mac:
+        print(json.dumps(collect_status(), ensure_ascii=False))
+        return 0
+
+    objects = get_bluez_managed_objects()
+    target_path = None
+    already_connected = False
+    adapter_powered = False
+    adapter_path = "/org/bluez/hci0"
+
+    for path, ifaces in objects.items():
+        adapter = ifaces.get("org.bluez.Adapter1")
+        if adapter:
+            adapter_path = path
+            if bool(adapter.get("Powered", False)):
+                adapter_powered = True
+        dev = ifaces.get("org.bluez.Device1")
+        if dev and normalize_mac(dev.get("Address", "")) == mac:
+            target_path = path
+            already_connected = bool(dev.get("Connected", False))
+
+    if not adapter_powered:
+        try:
+            subprocess.run(
+                ["rfkill", "unblock", "bluetooth"],
+                capture_output=True,
+                timeout=1.5,
+                check=False,
+            )
+            time.sleep(0.35)
+            subprocess.run(
+                ["bluetoothctl", "power", "on"],
+                capture_output=True,
+                timeout=2.0,
+                check=False,
+            )
+            time.sleep(0.25)
+            adapter_powered = True
+        except Exception:
+            pass
+
+    if adapter_powered and target_path and not already_connected:
+        # Attempt non-blocking / short-timeout D-Bus Connect on org.bluez.Device1
+        try:
+            subprocess.run(
+                [
+                    "busctl",
+                    "--system",
+                    "--timeout=3",
+                    "call",
+                    "org.bluez",
+                    target_path,
+                    "org.bluez.Device1",
+                    "Connect",
+                ],
+                capture_output=True,
+                timeout=3.5,
+                check=False,
+            )
+        except Exception:
+            pass
+
+    print(json.dumps(collect_status(), ensure_ascii=False))
+    return 0
+
+
+def cmd_set_setting(key: str, raw_value: str) -> int:
+    if key not in DEFAULT_SETTINGS or key == "version":
+        sys.stderr.write(f"Unknown setting key: {key}\n")
+        return 1
+
+    current = load_settings()
+    default_val = DEFAULT_SETTINGS[key]
+    if isinstance(default_val, list):
+        try:
+            parsed = json.loads(raw_value)
+        except ValueError:
+            sys.stderr.write(f"Invalid JSON list for {key}\n")
+            return 1
+        if not isinstance(parsed, list):
+            sys.stderr.write(f"{key} expects a JSON list\n")
+            return 1
+        val: Any = [sanitize_text(x, 200) for x in parsed][:50]
+    elif isinstance(default_val, bool):
+        val = raw_value.strip().lower() in ("1", "true", "yes", "on")
+    elif isinstance(default_val, int):
+        try:
+            val = int(raw_value.strip())
+        except ValueError:
+            sys.stderr.write(f"Invalid integer value for {key}\n")
+            return 1
+    else:
+        val = raw_value.strip()
+
+    current[key] = val
+    # Re-validate bounds
+    atomic_write_json(settings_file_path(), current, mode=0o600)
+    journal_event("setting_changed", {"key": key, "value": val if not isinstance(val, list) else f"{len(val)} items"})
+    if key == "weatherCity":
+        fetch_and_cache_weather(force=True)
+    print(json.dumps(collect_status(), ensure_ascii=False))
+    return 0
+
+
+def cmd_log_intruder(raw_attempt: str = "", raw_device_state: str = "") -> int:
+    """Record a failed unlock: time, attempt number and phone state. The typed password never reaches this helper."""
+    try:
+        attempt = max(0, min(9999, int(str(raw_attempt).strip())))
+    except ValueError:
+        attempt = 0
+    clean_state = sanitize_text(raw_device_state or "away", 24)
+    now_local = time.localtime()
+    entry = {
+        "id": int(time.time() * 1000),
+        "timestamp": time.strftime("%Y-%m-%d %H:%M:%S", now_local),
+        "timeShort": time.strftime("%H:%M:%S", now_local),
+        "dateShort": time.strftime("%d.%m.%Y", now_local),
+        "attempt": attempt,
+        "deviceState": clean_state,
+    }
+    existing = load_intruders()
+    updated = [entry] + existing[:49]
+    atomic_write_json(intruders_file_path(), {"version": 2, "entries": updated}, mode=0o600)
+    journal_event("wrong_password", {"attempt": attempt, "phone": clean_state})
+    print(json.dumps(collect_status(), ensure_ascii=False))
+    return 0
+
+
+def cmd_clear_intruders() -> int:
+    atomic_write_json(intruders_file_path(), {"version": 1, "entries": []}, mode=0o600)
+    print(json.dumps(collect_status(), ensure_ascii=False))
+    return 0
+
+
+def cmd_weather(force: bool = False) -> int:
+    w = fetch_and_cache_weather(force=force)
+    t = fetch_and_cache_threat_intel(force=force)
+    print(json.dumps({"weather": w, "threatIntel": t}, ensure_ascii=False))
+    return 0
+
+
+def journal_event(event_type: str, data: Optional[Dict[str, Any]] = None) -> None:
+    """Never let journaling break the lock screen."""
+    try:
+        proximity_journal.append_event(event_type, data)
+    except Exception:
+        pass
+
+
+def cmd_posture() -> int:
+    settings = load_settings()
+    if not settings.get("postureEnabled", True):
+        print(json.dumps({"schema": proximity_posture.SCHEMA, "disabled": True, "categories": []}))
+        return 0
+    print(json.dumps(proximity_posture.collect_posture(settings), ensure_ascii=False))
+    return 0
+
+
+def cmd_posture_accept() -> int:
+    settings = load_settings()
+    base = proximity_posture.accept_baseline(extra_watch=settings.get("watchExtraFiles") or [],
+                                             ignore={str(n) for n in settings.get("netIgnoreProcesses") or []})
+    journal_event("baseline_accepted", {"files": len(base.get("files", {})), "usb": len(base.get("usb", []))})
+    print(json.dumps({"ok": True, "files": len(base.get("files", {}))}))
+    return 0
+
+
+def cmd_posture_ack(row_id: str, label: str = "") -> int:
+    settings = load_settings()
+    if row_id.startswith("sector:"):
+        res = proximity_posture.acknowledge_sector(
+            row_id[7:],
+            extra_watch=settings.get("watchExtraFiles") or [],
+            ignore={str(n) for n in settings.get("netIgnoreProcesses") or []},
+        )
+        if res.get("ok"):
+            journal_event("alert_seen", {"item": sanitize_text(row_id, 40), "label": sanitize_text(label, 80), "kind": "sector", "count": res.get("count", 0)})
+        print(json.dumps(res))
+        return 0
+    res = proximity_posture.acknowledge(
+        row_id,
+        extra_watch=settings.get("watchExtraFiles") or [],
+        ignore={str(n) for n in settings.get("netIgnoreProcesses") or []},
+    )
+    if res.get("ok"):
+        journal_event("alert_seen", {"item": sanitize_text(row_id, 120), "label": sanitize_text(label, 80), "kind": res.get("kind", "")})
+    print(json.dumps(res))
+    return 0
+
+
+def cmd_journal(limit: int = 100) -> int:
+    print(json.dumps({"events": proximity_journal.read_events(limit)}, ensure_ascii=False))
+    return 0
+
+
+def cmd_journal_verify() -> int:
+    print(json.dumps(proximity_journal.verify()))
+    return 0
+
+
+def cmd_journal_add(event_type: str, raw_data: str = "") -> int:
+    try:
+        data = json.loads(raw_data) if raw_data else {}
+    except ValueError:
+        data = {}
+    proximity_journal.append_event(event_type, data if isinstance(data, dict) else {})
+    print(json.dumps({"ok": True}))
+    return 0
+
+
+def cmd_evidence_info() -> int:
+    print(json.dumps(proximity_evidence.info()))
+    return 0
+
+
+def cmd_capture_evidence(attempt_id: str) -> int:
+    settings = load_settings()
+    if not settings.get("intruderPhoto"):
+        print(json.dumps({"ok": False, "file": "", "reason": "disabled"}))
+        return 0
+    result = proximity_evidence.capture_photo(str(settings.get("cameraDevice", "auto")))
+    if result["ok"]:
+        raw = load_json_file(intruders_file_path()) or {}
+        entries = raw.get("entries") if isinstance(raw.get("entries"), list) else []
+        for item in entries:
+            if isinstance(item, dict) and str(item.get("id")) == str(attempt_id):
+                item["photo"] = result["file"]
+        for item in entries:
+            if isinstance(item, dict):
+                for gone in ("password", "masked", "stored"):
+                    item.pop(gone, None)
+        try:
+            atomic_write_json(intruders_file_path(), {"version": 2, "entries": entries}, mode=0o600)
+        except OSError:
+            pass
+    journal_event("intruder_photo", {"attempt": attempt_id, "ok": result["ok"], "file": result["file"], "reason": result["reason"]})
+    print(json.dumps(result))
+    return 0
+
+
+def main(argv: List[str]) -> int:
+    cmd = argv[1] if len(argv) > 1 else "status"
+    if cmd == "status":
+        print(json.dumps(collect_status(), ensure_ascii=False))
+        return 0
+    if cmd == "enroll":
+        if len(argv) < 3:
+            sys.stderr.write("Usage: omalock-bt enroll <MAC>\n")
+            return 1
+        return cmd_enroll(argv[2])
+    if cmd == "unenroll":
+        return cmd_unenroll()
+    if cmd == "reconnect":
+        return cmd_reconnect(argv[2] if len(argv) > 2 else None)
+    if cmd == "set":
+        if len(argv) < 4:
+            sys.stderr.write("Usage: omalock-bt set <key> <value>\n")
+            return 1
+        return cmd_set_setting(argv[2], argv[3])
+    if cmd == "toggle":
+        current = load_settings()
+        next_val = "false" if current.get("enabled", True) else "true"
+        return cmd_set_setting("enabled", next_val)
+    if cmd == "log-intruder":
+        # log-intruder <attempt-number> <present|away>. No password is accepted, from argv or from the environment.
+        n = argv[2] if len(argv) > 2 else ""
+        st = argv[3] if len(argv) > 3 else "away"
+        return cmd_log_intruder(n, st)
+    if cmd == "clear-intruders":
+        return cmd_clear_intruders()
+    if cmd == "weather":
+        force = "--force" in argv[2:]
+        return cmd_weather(force=force)
+    if cmd == "fido":
+        print(json.dumps(collect_fido2_status(), ensure_ascii=False))
+        return 0
+
+    if cmd == "posture":
+        return cmd_posture()
+    if cmd == "posture-accept":
+        return cmd_posture_accept()
+    if cmd == "posture-ack":
+        return cmd_posture_ack(argv[2] if len(argv) > 2 else "", argv[3] if len(argv) > 3 else "")
+    if cmd == "journal":
+        return cmd_journal(int(argv[2]) if len(argv) > 2 and argv[2].isdigit() else 100)
+    if cmd == "journal-verify":
+        return cmd_journal_verify()
+    if cmd == "journal-add":
+        return cmd_journal_add(argv[2] if len(argv) > 2 else "event", argv[3] if len(argv) > 3 else "")
+    if cmd == "evidence-info":
+        return cmd_evidence_info()
+    if cmd == "capture-evidence":
+        return cmd_capture_evidence(argv[2] if len(argv) > 2 else "")
+
+    sys.stderr.write(f"Unknown command: {cmd}\n")
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

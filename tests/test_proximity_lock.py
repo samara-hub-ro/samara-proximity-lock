@@ -1,0 +1,387 @@
+#!/usr/bin/env python3
+"""Automated test suite for Proximity Lock (samara-hub-ro.proximity-lock)."""
+
+import importlib.machinery
+import importlib.util
+import json
+import os
+import stat
+import subprocess
+import tempfile
+import unittest
+
+ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+BT_BIN = os.path.join(ROOT_DIR, "bin", "proximity-lock-bt")
+
+
+def load_proximity_lock_bt():
+    loader = importlib.machinery.SourceFileLoader("proximity_lock_bt", BT_BIN)
+    spec = importlib.util.spec_from_loader("proximity_lock_bt", loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+class TestProximityLockBt(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.bt = load_proximity_lock_bt()
+
+    def test_normalize_mac(self):
+        self.assertEqual(self.bt.normalize_mac("aa:bb:cc:dd:ee:ff"), "AA:BB:CC:DD:EE:FF")
+        self.assertEqual(self.bt.normalize_mac("aa-bb-cc-dd-ee-ff"), "AA:BB:CC:DD:EE:FF")
+        self.assertEqual(self.bt.normalize_mac("invalid-mac"), "")
+        self.assertEqual(self.bt.normalize_mac("AA:BB:CC:DD:EE"), "")
+
+    def test_fingerprint_determinism_and_spoof_sensitivity(self):
+        uuids_a = [
+            "0000110e-0000-1000-8000-00805f9b34fb",
+            "0000110a-0000-1000-8000-00805f9b34fb",
+            "ephemeral-custom-uuid-ignored",
+        ]
+        uuids_b = [
+            "0000110a-0000-1000-8000-00805f9b34fb",
+            "0000110e-0000-1000-8000-00805f9b34fb",
+        ]
+        fp1 = self.bt.compute_device_fingerprint(
+            "aa:bb:cc:dd:ee:ff", "public", "bluetooth:v0094p0004d0100", 2360344, uuids_a
+        )
+        fp2 = self.bt.compute_device_fingerprint(
+            "AA:BB:CC:DD:EE:FF", "public", "bluetooth:v0094p0004d0100", 2360344, uuids_b
+        )
+        self.assertEqual(fp1, fp2)
+        self.assertEqual(len(fp1), 24)
+
+        fp_spoof = self.bt.compute_device_fingerprint(
+            "AA:BB:CC:DD:EE:FF", "random", "bluetooth:v0000p0000d0000", 0, uuids_b
+        )
+        self.assertNotEqual(fp1, fp_spoof)
+
+    def test_rssi_normalization_golden_and_dbm(self):
+        m_near = self.bt.normalize_rssi_metrics(-2, None, "BR/EDR")
+        self.assertEqual(m_near["rssiScale"], "golden_db")
+        self.assertEqual(m_near["proximityZone"], "near")
+        self.assertGreaterEqual(m_near["signalPercent"], 85)
+
+        m_far = self.bt.normalize_rssi_metrics(-14, None, "BR/EDR")
+        self.assertEqual(m_far["proximityZone"], "far")
+
+        m_ble_near = self.bt.normalize_rssi_metrics(-55, None, "LE")
+        self.assertEqual(m_ble_near["rssiScale"], "absolute_dbm")
+        self.assertEqual(m_ble_near["proximityZone"], "near")
+
+        m_ble_vfar = self.bt.normalize_rssi_metrics(-88, None, "LE")
+        self.assertEqual(m_ble_vfar["proximityZone"], "very_far")
+
+        m_unreach = self.bt.normalize_rssi_metrics(0, None, "BR/EDR", l2cap_reachable=False)
+        self.assertEqual(m_unreach["rssiScale"], "unreachable")
+        self.assertEqual(m_unreach["proximityZone"], "very_far")
+        self.assertLessEqual(m_unreach["signalPercent"], 15)
+
+    def test_settings_persistence_and_0600_permissions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dev_file = os.path.join(tmp, "proximity-lock-device.json")
+            set_file = os.path.join(tmp, "proximity-lock-settings.json")
+            int_file = os.path.join(tmp, "proximity-lock-intruders.json")
+            env = dict(os.environ)
+            env["PROXIMITY_LOCK_DEVICE_FILE"] = dev_file
+            env["PROXIMITY_LOCK_SETTINGS_FILE"] = set_file
+            env["PROXIMITY_LOCK_INTRUDERS_FILE"] = int_file
+
+            res = subprocess.run(
+                [BT_BIN, "set", "graceSeconds", "15"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            payload = json.loads(res.stdout)
+            self.assertEqual(payload["settings"]["graceSeconds"], 15)
+            self.assertEqual(payload["settings"]["lockScreenTimeoutSec"], 3600)
+            self.assertTrue(payload["settings"]["cyberHud"])
+
+            mode = stat.S_IMODE(os.stat(set_file).st_mode)
+            self.assertEqual(mode, 0o600)
+
+            # Test master enabled toggle command
+            self.assertTrue(payload["settings"]["enabled"])
+            res_off = subprocess.run(
+                [BT_BIN, "toggle"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            payload_off = json.loads(res_off.stdout)
+            self.assertFalse(payload_off["settings"]["enabled"])
+
+            res_on = subprocess.run(
+                [BT_BIN, "toggle"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            payload_on = json.loads(res_on.stdout)
+            self.assertTrue(payload_on["settings"]["enabled"])
+
+            # Test intruder logging and clearing (time, attempt number and phone state only)
+            res_int = subprocess.run(
+                [BT_BIN, "log-intruder", "2", "away"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            payload_int = json.loads(res_int.stdout)
+            self.assertEqual(len(payload_int["intruders"]), 1)
+            self.assertEqual(payload_int["intruders"][0]["attempt"], 2)
+            self.assertNotIn("password", payload_int["intruders"][0])
+            self.assertEqual(payload_int["intruders"][0]["deviceState"], "away")
+            int_mode = stat.S_IMODE(os.stat(int_file).st_mode)
+            self.assertEqual(int_mode, 0o600)
+
+            res_clr = subprocess.run(
+                [BT_BIN, "clear-intruders"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            payload_clr = json.loads(res_clr.stdout)
+            self.assertEqual(len(payload_clr["intruders"]), 0)
+
+            # Test language setting across all 6 languages + auto + fallback
+            for lang in ("ro", "en", "fr", "hu", "de", "es", "auto"):
+                res_lang = subprocess.run(
+                    [BT_BIN, "set", "language", lang],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                payload_lang = json.loads(res_lang.stdout)
+                self.assertEqual(payload_lang["settings"]["language"], lang)
+
+            res_invalid_lang = subprocess.run(
+                [BT_BIN, "set", "language", "invalid_lang"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            payload_invalid = json.loads(res_invalid_lang.stdout)
+            self.assertEqual(payload_invalid["settings"]["language"], "ro")
+
+    def test_i18n_catalogs_consistency(self):
+        i18n_dir = os.path.join(ROOT_DIR, "i18n")
+        expected_langs = ("ro", "en", "fr", "hu", "de", "es")
+        catalogs = {}
+        for lang in expected_langs:
+            path = os.path.join(i18n_dir, f"{lang}.json")
+            self.assertTrue(os.path.isfile(path), f"Missing translation file: {path}")
+            with open(path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            self.assertIsInstance(data, dict)
+            for req_key in ("setting.language", "lang.auto", "lock.intruderAttemptLabel", "lock.intruderCompactNote"):
+                self.assertIn(req_key, data, f"Missing {req_key} in {lang}.json")
+            catalogs[lang] = set(data.keys())
+
+        base_keys = catalogs["ro"]
+        for lang in expected_langs:
+            self.assertEqual(catalogs[lang], base_keys, f"Key mismatch between ro.json and {lang}.json")
+
+    def test_weather_icon_mapping(self):
+        icon_day, key_day = self.bt.weather_icon_and_key(0, 1)
+        self.assertEqual(key_day, "weather.clear")
+        self.assertTrue(len(icon_day) > 0)
+
+        icon_storm, key_storm = self.bt.weather_icon_and_key(95, 0)
+        self.assertEqual(key_storm, "weather.storm")
+        self.assertTrue(len(icon_storm) > 0)
+
+    def test_bucharest_default_and_threat_intel_sanitization(self):
+        self.assertEqual(self.bt.DEFAULT_SETTINGS["weatherCity"], "București")
+        self.assertIn("bucurești", self.bt.KNOWN_CITY_COORDS)
+        city_label, lat, lon = self.bt.KNOWN_CITY_COORDS["bucurești"]
+        self.assertEqual(city_label, "București")
+        self.assertAlmostEqual(lat, 44.4268, places=3)
+        self.assertAlmostEqual(lon, 26.1025, places=3)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            threat_file = os.path.join(tmp, "proximity-lock-threat-cache.json")
+            os.environ["PROXIMITY_LOCK_THREAT_FILE"] = threat_file
+            try:
+                self.bt.atomic_write_json(
+                    threat_file,
+                    {
+                        "infocon": "green\n<script>",
+                        "c2Count": 5,
+                        "c2Sample": "QakBot\n<img src=x>",
+                        "c2Matches": 0,
+                        "activeSockets": 12,
+                        "socketSamples": ["142.251.127.84:443 [HTTPS]\n<script>"],
+                        "topPorts": [
+                            {
+                                "port": 22,
+                                "service": "SSH\r\n",
+                                "records": 445070,
+                                "sources": 11148,
+                            }
+                        ],
+                        "advisories": [
+                            {
+                                "id": "CVE-2026-9999\r\n",
+                                "severity": "critical",
+                                "summary": "Test <img src=https://example.invalid/x> summary",
+                            }
+                        ],
+                        "updatedAt": 123456,
+                    },
+                )
+                loaded = self.bt.load_cached_threat_intel()
+                self.assertIsNotNone(loaded)
+                self.assertNotIn("\n", loaded["c2Sample"])
+                self.assertEqual(loaded["advisories"][0]["severity"], "CRITICAL")
+                self.assertEqual(loaded["advisories"][0]["id"], "CVE-2026-9999")
+                self.assertEqual(loaded["topPorts"][0]["port"], 22)
+                self.assertEqual(loaded["topPorts"][0]["service"], "SSH")
+                self.assertNotIn("\n", loaded["socketSamples"][0])
+            finally:
+                os.environ.pop("PROXIMITY_LOCK_THREAT_FILE", None)
+
+    def test_system_telemetry_collection(self):
+        telemetry = self.bt.collect_system_telemetry()
+        self.assertIsInstance(telemetry, dict)
+        self.assertGreaterEqual(telemetry["cpuCores"], 1)
+        self.assertGreaterEqual(telemetry["cpuPercent"], 1)
+        self.assertLessEqual(telemetry["cpuPercent"], 100)
+        self.assertGreater(telemetry["ramTotalGb"], 0)
+        self.assertGreaterEqual(telemetry["ramPercent"], 1)
+        self.assertLessEqual(telemetry["ramPercent"], 100)
+        self.assertGreater(telemetry["diskTotalGb"], 0)
+        self.assertTrue(len(telemetry["uptime"]) > 0)
+
+    def test_fido2_status_and_settings(self):
+        fido = self.bt.collect_fido2_status()
+        self.assertIsInstance(fido, dict)
+        self.assertIn("present", fido)
+        self.assertIn("deviceName", fido)
+        self.assertIn("pamConfigured", fido)
+        self.assertIn("enrolled", fido)
+        self.assertIn("configured", fido)
+        self.assertTrue(self.bt.DEFAULT_SETTINGS["fidoEnabled"])
+        self.assertTrue(self.bt.DEFAULT_SETTINGS["fidoLockOnUnplug"])
+        self.assertFalse(self.bt.DEFAULT_SETTINGS["fidoRequirePhone"])
+
+
+class TestSecurityHardening(unittest.TestCase):
+    """Regresii pentru defectele din revizuirea de securitate (Faza 1)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.bt = load_proximity_lock_bt()
+
+    def _env(self, tmp):
+        env = dict(os.environ)
+        for k, f in (
+            ("PROXIMITY_LOCK_DEVICE_FILE", "device.json"),
+            ("PROXIMITY_LOCK_SETTINGS_FILE", "settings.json"),
+            ("PROXIMITY_LOCK_INTRUDERS_FILE", "intruders.json"),
+            ("PROXIMITY_LOCK_WEATHER_FILE", "weather.json"),
+            ("PROXIMITY_LOCK_THREAT_FILE", "threat.json"),
+        ):
+            env[k] = os.path.join(tmp, f)
+        env["XDG_RUNTIME_DIR"] = tmp
+        return env
+
+    def test_intruder_entry_has_no_password_and_is_private(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = self._env(tmp)
+            env["PROXIMITY_LOCK_ATTEMPT"] = "parola-gresita-123"  # ignored: the helper has no password channel
+            proc = subprocess.run([BT_BIN, "log-intruder", "4", "present"], env=env, capture_output=True, text=True, timeout=20)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            path = env["PROXIMITY_LOCK_INTRUDERS_FILE"]
+            with open(path, encoding="utf-8") as fh:
+                raw = fh.read()
+            self.assertNotIn("parola-gresita-123", raw)
+            entry = json.loads(raw)["entries"][0]
+            self.assertEqual((entry["attempt"], entry["deviceState"]), (4, "present"))
+            self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+
+    def test_unknown_rssi_is_fail_closed(self):
+        m = self.bt.normalize_rssi_metrics(None, None, "BR/EDR", True)
+        self.assertFalse(m["rssiKnown"])
+        self.assertEqual(m["signalPercent"], 0)
+        self.assertEqual(m["proximityZone"], "unknown")
+        for raw, link in ((-1, "BR/EDR"), (-55, "LE"), (-90, "LE")):
+            self.assertTrue(self.bt.normalize_rssi_metrics(raw, None, link, True)["rssiKnown"])
+
+    def _status_with(self, tmp, hci_rssi):
+        bt = self.bt
+        addr = "AA:BB:CC:DD:EE:FF"
+        uuids = ["0000110a-0000-1000-8000-00805f9b34fb"]
+        fp = bt.compute_device_fingerprint(addr, "public", "usb:v1d6bp0246d0001", 0x5A020C, uuids)
+        os.environ["PROXIMITY_LOCK_DEVICE_FILE"] = os.path.join(tmp, "device.json")
+        os.environ["PROXIMITY_LOCK_SETTINGS_FILE"] = os.path.join(tmp, "settings.json")
+        bt.atomic_write_json(os.environ["PROXIMITY_LOCK_DEVICE_FILE"], {
+            "address": addr, "name": "Test", "addressType": "public", "fingerprint": fp})
+        objects = {
+            "/org/bluez/hci0": {"org.bluez.Adapter1": {"Powered": True, "Address": "11:22:33:44:55:66"}},
+            "/org/bluez/hci0/dev_AA": {"org.bluez.Device1": {
+                "Address": addr, "Alias": "Test", "Paired": True, "Bonded": True, "Trusted": True,
+                "Connected": True, "AddressType": "public", "Modalias": "usb:v1d6bp0246d0001",
+                "Class": 0x5A020C, "UUIDs": uuids}},
+        }
+        hci = {"hciConnected": True, "hciAuthenticated": True, "hciEncrypted": True, "hciSecure": False,
+               "hciHandle": 1, "hciLinkType": "BR/EDR", "linkMode": 6, "linkModeHex": "0x0006",
+               "authType": 0, "hciRssi": hci_rssi, "l2capReachable": True, "l2capRttMs": 5.0}
+        orig = (bt.get_bluez_managed_objects, bt.query_hci_security_and_rssi,
+                bt.collect_system_telemetry, bt.collect_fido2_status)
+        bt.get_bluez_managed_objects = lambda: objects
+        bt.query_hci_security_and_rssi = lambda *a, **k: hci
+        bt.collect_system_telemetry = lambda: {}
+        bt.collect_fido2_status = lambda: {}
+        try:
+            return bt.collect_status()["enrolled"]
+        finally:
+            (bt.get_bluez_managed_objects, bt.query_hci_security_and_rssi,
+             bt.collect_system_telemetry, bt.collect_fido2_status) = orig
+            os.environ.pop("PROXIMITY_LOCK_DEVICE_FILE", None)
+            os.environ.pop("PROXIMITY_LOCK_SETTINGS_FILE", None)
+
+    def test_unlock_denied_when_rssi_unknown_but_allowed_when_near(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            unknown = self._status_with(tmp, None)
+            self.assertTrue(unknown["cryptoVerified"])
+            self.assertFalse(unknown["rssiKnown"])
+            self.assertFalse(unknown["unlockSignalOk"], "RSSI necunoscut NU are voie sa deblocheze")
+            self.assertFalse(unknown["distanceWeak"], "fara RSSI nu declaram 'departe' (evita bucle de blocare)")
+        with tempfile.TemporaryDirectory() as tmp:
+            near = self._status_with(tmp, -1)
+            self.assertTrue(near["rssiKnown"])
+            self.assertTrue(near["unlockSignalOk"])
+
+    def test_threat_intel_never_fabricates_when_offline(self):
+        bt = self.bt
+        with tempfile.TemporaryDirectory() as tmp:
+            os.environ["PROXIMITY_LOCK_THREAT_FILE"] = os.path.join(tmp, "threat.json")
+            orig = (bt.safe_https_json, bt.safe_https_json_any, bt.inspect_local_active_sockets)
+            bt.safe_https_json = lambda *a, **k: None
+            bt.safe_https_json_any = lambda *a, **k: None
+            bt.inspect_local_active_sockets = lambda: (0, [], [])
+            try:
+                t = bt.fetch_and_cache_threat_intel(force=True)
+            finally:
+                bt.safe_https_json, bt.safe_https_json_any, bt.inspect_local_active_sockets = orig
+                os.environ.pop("PROXIMITY_LOCK_THREAT_FILE", None)
+            self.assertEqual(t["status"], "offline")
+            self.assertEqual(t["infocon"], "unknown")
+            self.assertEqual(t["topPorts"], [])
+            self.assertEqual(t["advisories"], [])
+            self.assertEqual(t["c2Sample"], "")
+            self.assertEqual(t["feeds"], {"sans": False, "github": False, "feodo": False})
+
+
+if __name__ == "__main__":
+    unittest.main()
