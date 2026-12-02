@@ -172,7 +172,8 @@ Se schimbă din panou sau cu `proximity-lock-bt set <cheie> <valoare>` (liste: J
 ## 9. Ce date ies din calculator
 
 - **Meteo** (Open-Meteo) pentru orașul setat.
-- **Lista botnet Feodo** (abuse.ch), folosită doar pentru comparare locală.
+- **Fluxuri de threat intelligence**, cereri simple de citire folosite doar pentru comparare locală și linia de stare: lista botnet Feodo (abuse.ch), SANS Internet Storm Center (`isc.sans.edu`) și avizele de securitate GitHub (`api.github.com`).
+- **Încredere Bluetooth:** înrolarea telefonului și acțiunea *reconectare* lucrează prin BlueZ: pot marca dispozitivul ca de încredere, îl pot împerechea sau reconecta și pot porni adaptorul. Eliminarea telefonului din panou anulează înrolarea; încrederea setată din setările Bluetooth ale sistemului se revocă de acolo.
 - Nimic altceva. Starea calculatorului, jurnalul și fotografiile **nu părăsesc** mașina.
 
 ## 10. Depanare

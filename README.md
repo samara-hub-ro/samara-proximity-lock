@@ -47,7 +47,8 @@ Optional (each missing tool just makes its row "unavailable", never an alert): `
 
 - **Reads** (no root, read-only): process and socket lists, sysfs hardware sensors, USB devices, Wi-Fi name, the hashes of a small set of sensitive files (PAM files of this lock, `~/.ssh`, shell start-up files, autostart, `crontab`, this plugin's own code) to notice changes. File contents are never stored or shown.
 - **Writes** only its own files in `~/.config/omarchy/proximity-lock-*` (permissions `0600`) and, if you turn it on, photos in `~/.config/omarchy/proximity-lock-evidence/` (`0700`). It never changes system settings. The installer edits `shell.json` only with your consent and after a backup.
-- **Sends** only two kinds of requests: weather (Open-Meteo) for your configured city, and the public Feodo botnet blocklist (abuse.ch), used for local comparison. The state of your computer, the journal and photos never leave the machine.
+- **Sends** only plain read requests to public sources, with nothing about your computer in them: weather (Open-Meteo) for your configured city, and threat-intelligence feeds used for local comparison and the status line: the Feodo botnet blocklist (abuse.ch), the SANS Internet Storm Center (`isc.sans.edu`, threat level and top ports) and GitHub security advisories (`api.github.com`). The state of your computer, the journal and photos never leave the machine.
+- **Bluetooth trust:** enrolling a phone and the *reconnect* action act on BlueZ: they can mark the device trusted, pair or reconnect it, and may power the adapter on. Removing the phone in the panel reverts the enrollment; trust set in your system Bluetooth settings is yours to revoke there.
 - **Camera:** off by default. When on, one frame per wrong password, stored locally, and the camera light turns on.
 
 ## Documentation

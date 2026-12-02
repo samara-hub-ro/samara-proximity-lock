@@ -92,3 +92,8 @@ function formatDateTimeLocal(dateObj) {
   var dd = String(d.getDate()).padStart(2, "0")
   return yy + "-" + mo + "-" + dd + " " + formatTimeHHMMSS(d)
 }
+
+// A Public context never unlocks hands-free: the phone being near is not enough in a place full of strangers.
+function isHandsFreeUnlockAllowed(context) {
+  return String(context || "auto").toLowerCase() !== "public"
+}

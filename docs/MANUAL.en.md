@@ -136,8 +136,10 @@ Change them in the panel or with `proximity-lock-bt set <key> <value>` (lists as
 
 ## 9. What leaves the computer
 
+- **Bluetooth trust:** enrolling a phone and the *reconnect* action act on BlueZ (they can mark the device trusted, pair or reconnect it and power the adapter on). Removing the phone in the panel reverts the enrollment.
+
 - **Weather** (Open-Meteo) for the configured city.
-- **Feodo botnet list** (abuse.ch), used only for local comparison.
+- **Threat-intelligence feeds**, plain read requests used only for local comparison and the status line: the Feodo botnet list (abuse.ch), the SANS Internet Storm Center (`isc.sans.edu`) and GitHub security advisories (`api.github.com`).
 - Nothing else. The computer's state, the journal and the photos **never leave** the machine.
 
 ## 10. Troubleshooting

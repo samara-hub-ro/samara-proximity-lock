@@ -1956,9 +1956,10 @@ def cmd_capture_evidence(attempt_id: str) -> int:
     if result["ok"]:
         raw = load_json_file(intruders_file_path()) or {}
         entries = raw.get("entries") if isinstance(raw.get("entries"), list) else []
-        for item in entries:
-            if isinstance(item, dict) and str(item.get("id")) == str(attempt_id):
-                item["photo"] = result["file"]
+        # `attempt_id` is the attempt number of the failure just logged; it belongs to the newest entry.
+        newest = next((i for i in entries if isinstance(i, dict)), None)
+        if newest is not None and str(newest.get("attempt")) == str(attempt_id):
+            newest["photo"] = result["file"]
         for item in entries:
             if isinstance(item, dict):
                 for gone in ("password", "masked", "stored"):

@@ -3,6 +3,8 @@
 
 import importlib.machinery
 import importlib.util
+import contextlib
+import io
 import json
 import os
 import stat
@@ -87,6 +89,8 @@ class TestProximityLockBt(unittest.TestCase):
             env["PROXIMITY_LOCK_DEVICE_FILE"] = dev_file
             env["PROXIMITY_LOCK_SETTINGS_FILE"] = set_file
             env["PROXIMITY_LOCK_INTRUDERS_FILE"] = int_file
+            for k, f in (("PROXIMITY_LOCK_JOURNAL_FILE", "journal.jsonl"), ("PROXIMITY_LOCK_BASELINE_FILE", "baseline.json"), ("PROXIMITY_LOCK_EVIDENCE_DIR", "evidence")):
+                env[k] = os.path.join(os.path.dirname(int_file), f)
 
             res = subprocess.run(
                 [BT_BIN, "set", "graceSeconds", "15"],
@@ -288,6 +292,9 @@ class TestSecurityHardening(unittest.TestCase):
             ("PROXIMITY_LOCK_DEVICE_FILE", "device.json"),
             ("PROXIMITY_LOCK_SETTINGS_FILE", "settings.json"),
             ("PROXIMITY_LOCK_INTRUDERS_FILE", "intruders.json"),
+            ("PROXIMITY_LOCK_JOURNAL_FILE", "journal.jsonl"),
+            ("PROXIMITY_LOCK_BASELINE_FILE", "baseline.json"),
+            ("PROXIMITY_LOCK_EVIDENCE_DIR", "evidence"),
             ("PROXIMITY_LOCK_WEATHER_FILE", "weather.json"),
             ("PROXIMITY_LOCK_THREAT_FILE", "threat.json"),
         ):
@@ -308,6 +315,38 @@ class TestSecurityHardening(unittest.TestCase):
             entry = json.loads(raw)["entries"][0]
             self.assertEqual((entry["attempt"], entry["deviceState"]), (4, "present"))
             self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+
+    @staticmethod
+    def _entries(env):
+        with open(env["PROXIMITY_LOCK_INTRUDERS_FILE"], encoding="utf-8") as fh:
+            return json.load(fh)["entries"]
+
+    def test_evidence_photo_attaches_to_the_newest_matching_attempt(self):
+        bt = self.bt
+        with tempfile.TemporaryDirectory() as tmp:
+            env = self._env(tmp)
+            saved = {k: os.environ.get(k) for k in env}
+            os.environ.update({k: env[k] for k in env if k.startswith("PROXIMITY_LOCK_") or k == "XDG_RUNTIME_DIR"})
+            real = bt.proximity_evidence.capture_photo
+            try:
+                bt.atomic_write_json(env["PROXIMITY_LOCK_SETTINGS_FILE"], {"intruderPhoto": True})
+                with contextlib.redirect_stdout(io.StringIO()):
+                    bt.cmd_log_intruder("2", "away")
+                bt.proximity_evidence.capture_photo = lambda device="auto", **kw: {"ok": True, "file": "x.jpg", "reason": ""}
+                with contextlib.redirect_stdout(io.StringIO()):
+                    bt.cmd_capture_evidence("1")  # stale attempt number: must not be attached
+                    entries = self._entries(env)
+                    self.assertNotIn("photo", entries[0])
+                    bt.cmd_capture_evidence("2")
+                entries = self._entries(env)
+                self.assertEqual(entries[0].get("photo"), "x.jpg")
+            finally:
+                bt.proximity_evidence.capture_photo = real
+                for k, v in saved.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
 
     def test_unknown_rssi_is_fail_closed(self):
         m = self.bt.normalize_rssi_metrics(None, None, "BR/EDR", True)

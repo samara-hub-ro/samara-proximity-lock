@@ -541,6 +541,7 @@ Item {
         // activates the FIDO2 key instead of unlocking hands-free, unless autoUnlock is explicitly
         // enabled while FIDO2 touch requirement is turned off.
         if (btSettings.autoUnlock === true
+            && ProximityModel.isHandsFreeUnlockAllowed(btSettings.context)
             && !fidoEnabled
             && !manualLockHold
             && lockSettled
@@ -1429,6 +1430,20 @@ Item {
       logIntruderProc.environment = ({})
       logIntruderProc.command = [root.btHelperBin, "status"]
       if (exitCode === 0) root.applyBtPayload(logIntruderStdout.text)
+      // Optional photo (setting off by default): taken only after the entry exists, so it can be attached to it.
+      if (root.btSettings && root.btSettings.intruderPhoto === true && root.failedAttempts > 0
+          && !captureEvidenceProc.running) {
+        captureEvidenceProc.command = [root.btHelperBin, "capture-evidence", String(root.failedAttempts)]
+        captureEvidenceProc.running = true
+      }
+    }
+  }
+
+  Process {
+    id: captureEvidenceProc
+    command: [root.btHelperBin, "status"]
+    onExited: function(exitCode) {
+      captureEvidenceProc.command = [root.btHelperBin, "status"]
     }
   }
 

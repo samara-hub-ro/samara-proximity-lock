@@ -10,7 +10,7 @@ BarWidget {
 
   PluginTranslations {
     id: strings
-    overrideLanguage: root.settings && root.settings.language ? String(root.settings.language) : "ro"
+    overrideLanguage: root.lockSettings && root.lockSettings.language ? String(root.lockSettings.language) : "ro"
   }
 
   property var api: Bridge.current()
@@ -28,8 +28,8 @@ BarWidget {
   }
 
   readonly property var enrolled: api && api.enrolled ? api.enrolled : null
-  readonly property var settings: api && api.settings ? api.settings : ({})
-  readonly property bool pluginEnabled: !settings || settings.enabled !== false
+  readonly property var lockSettings: api && api.settings ? api.settings : ({})
+  readonly property bool pluginEnabled: !lockSettings || lockSettings.enabled !== false
   readonly property bool hasEnrolled: !!(enrolled && enrolled.address)
   readonly property bool adapterPowered: !api || api.adapterPowered !== false
   readonly property bool cryptoVerified: !!(enrolled && enrolled.cryptoVerified)
@@ -37,7 +37,7 @@ BarWidget {
   readonly property int graceSec: api && typeof api.graceRemainingSec === "number" ? api.graceRemainingSec : 0
   readonly property int signalPct: api && typeof api.smoothedSignal === "number" ? api.smoothedSignal : 0
   readonly property string proxZone: api && api.proximityZone ? String(api.proximityZone) : "disconnected"
-  readonly property bool autoLockOn: !settings || settings.autoLock !== false
+  readonly property bool autoLockOn: !lockSettings || lockSettings.autoLock !== false
   readonly property bool fidoPresent: !!(api && api.fidoPresent)
   readonly property string fidoDeviceName: ProximityModel.safeText((api && api.fidoDeviceName) || "FIDO2", 28)
 
@@ -82,7 +82,7 @@ BarWidget {
       color: root.padlockColor
       shackleOpen: !root.pluginEnabled || !root.cryptoVerified || root.smartPaused || root.graceSec > 0
       mode: root.markMode
-      animated: !(root.settings && root.settings.reduceMotion === true)
+      animated: !(root.lockSettings && root.lockSettings.reduceMotion === true)
     }
   }
 

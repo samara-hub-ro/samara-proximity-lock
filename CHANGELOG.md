@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.6.0 — 2026-12-02
+
+Closes the three non-blocking notes of the marketplace review of 1.5.0 and two gaps found in an audit.
+
+- **Public context now really blocks hands-free unlock.** `context: public` was documented as "no automatic unlock" but the unlock decision never read it. `ProximityModel.isHandsFreeUnlockAllowed` is now part of the decision; with Public, the phone being near no longer unlocks (FIDO2 key or password still do). Covered by `tests/test_unlock_gate.py`.
+- **Intruder photo is wired.** With `intruderPhoto` on, a failed unlock takes one frame after the journal entry exists and attaches it to that entry (`capture-evidence <attempt number>`). Off by default; the typed password is still never read.
+- **Docs:** README and manuals now list every outgoing request (Open-Meteo, Feodo/abuse.ch, SANS ISC, GitHub advisories) and explain that enrollment and reconnect can change Bluetooth trust and adapter state.
+- `BarWidget.qml`: renamed the local `settings` property to `lockSettings` so it no longer shadows the base type's property.
+- Tests no longer write to the real journal, baseline or evidence folder.
+
 ## 1.5.1 — 2026-11-20
 
 - **Deterrent without a password:** the lock screen shows an escalating warning (1-2 attempts: recorded and visible to the owner; 3-4: repeated and flagged; 5+: intrusion flagged), in six languages. Every claim is true: the journal is hash-chained and the owner sees the "while you were away" report.
