@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- `Panel.qml`: use `Commons.Color.*` instead of bare `Color.*`, which Qt 6.12 (Omarchy 4.5+) shadows with its own `Color` type (marketplace check `qt612-unqualified-color`).
+
 ## 1.6.0 — 2026-12-02
 
 Closes the three non-blocking notes of the marketplace review of 1.5.0 and two gaps found in an audit.

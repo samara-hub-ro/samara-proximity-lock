@@ -238,10 +238,10 @@ Item {
   }
 
   readonly property color statusBadgeColor: {
-    if (!pluginEnabled) return Qt.darker(Color.foreground, 1.4)
-    if (!adapterPowered || graceSec > 0) return Color.urgent
-    if (isCryptoVerified && !smartPaused) return Color.accent
-    return Qt.darker(Color.foreground, 1.4)
+    if (!pluginEnabled) return Qt.darker(Commons.Color.foreground, 1.4)
+    if (!adapterPowered || graceSec > 0) return Commons.Color.urgent
+    if (isCryptoVerified && !smartPaused) return Commons.Color.accent
+    return Qt.darker(Commons.Color.foreground, 1.4)
   }
 
   function formatLogEntry(item) {
@@ -256,13 +256,13 @@ Item {
   }
 
   // ---- Theme Shortcuts ----------------------------------------------------
-  readonly property color foreground: Color.foreground
-  readonly property color background: Color.background
-  readonly property color accent: Color.accent
-  readonly property color urgent: Color.urgent
-  readonly property color dim: Qt.darker(Color.foreground, 1.45)
-  readonly property color cardSurface: Qt.rgba(Color.foreground.r, Color.foreground.g, Color.foreground.b, 0.06)
-  readonly property color cardBorder: Qt.rgba(Color.foreground.r, Color.foreground.g, Color.foreground.b, 0.14)
+  readonly property color foreground: Commons.Color.foreground
+  readonly property color background: Commons.Color.background
+  readonly property color accent: Commons.Color.accent
+  readonly property color urgent: Commons.Color.urgent
+  readonly property color dim: Qt.darker(Commons.Color.foreground, 1.45)
+  readonly property color cardSurface: Qt.rgba(Commons.Color.foreground.r, Commons.Color.foreground.g, Commons.Color.foreground.b, 0.06)
+  readonly property color cardBorder: Qt.rgba(Commons.Color.foreground.r, Commons.Color.foreground.g, Commons.Color.foreground.b, 0.14)
   readonly property string fontFamily: Style.font.family
 
   Timer {
@@ -392,7 +392,7 @@ Item {
 
     Rectangle {
       anchors.fill: parent
-      color: Color.menu.scrim
+      color: Commons.Color.menu.scrim
     }
 
     MouseArea {
