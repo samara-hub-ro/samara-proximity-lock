@@ -1429,11 +1429,20 @@ Item {
     onExited: function(exitCode) {
       logIntruderProc.environment = ({})
       logIntruderProc.command = [root.btHelperBin, "status"]
-      if (exitCode === 0) root.applyBtPayload(logIntruderStdout.text)
-      // Optional photo (setting off by default): taken only after the entry exists, so it can be attached to it.
-      if (root.btSettings && root.btSettings.intruderPhoto === true && root.failedAttempts > 0
+      var intruderId = 0
+      if (exitCode === 0) {
+        root.applyBtPayload(logIntruderStdout.text)
+        try {
+          intruderId = Number(JSON.parse(String(logIntruderStdout.text || "")).intruderId) || 0
+        } catch (e) {
+          intruderId = 0
+        }
+      }
+      // Optional photo (setting off by default): only for an entry the helper confirmed it persisted (its stable id),
+      // so a failed log write never produces a photo and a photo is never attached to another entry.
+      if (intruderId > 0 && root.btSettings && root.btSettings.intruderPhoto === true
           && !captureEvidenceProc.running) {
-        captureEvidenceProc.command = [root.btHelperBin, "capture-evidence", String(root.failedAttempts)]
+        captureEvidenceProc.command = [root.btHelperBin, "capture-evidence", String(intruderId)]
         captureEvidenceProc.running = true
       }
     }

@@ -9,7 +9,7 @@ Acest document conține întreaga documentație tehnică, arhitectura de securit
 - **Plugin ID**: `samara-hub-ro.proximity-lock`
 - **Display Name**: `Proximity Lock`
 - **Author**: `samara-hub-ro`
-- **Version**: `1.6.0`
+- **Version**: `1.6.1`
 - **License**: `MIT`
 - **Suggested GitHub Repo Name**: `samara-hub-ro/omarchy-proximity-lock` sau `samara-hub-ro/proximity-lock`
 - **Kinds**: `["service", "panel", "bar-widget"]`
@@ -205,7 +205,7 @@ bin/proximity-lock-bt weather [--force]
 
 | Fișier | Rol |
 |--------|-----|
-| `manifest.json` | Manifestul oficial (`schemaVersion: 1`, `id: "samara-hub-ro.proximity-lock"`, `version: "1.6.0"`) |
+| `manifest.json` | Manifestul oficial (`schemaVersion: 1`, `id: "samara-hub-ro.proximity-lock"`, `version: "1.6.1"`) |
 | `PluginTranslations.qml` | Motorul reactiv de traduceri cu suport `overrideLanguage` (`auto`, `ro`, `en`, `fr`, `hu`, `de`, `es`) și `formatLocale` dedicat |
 | `BrandMark.qml` | Iconița vectorială (lacăt verde `#22C55E` când e activat / roșu `#EF4444` când e dezactivat, cu verigă dinamică și gaură de cheie decupată) |
 | `CyberSecurityHud.qml` | Grafica animată de securitate cibernetică de pe Lock Screen (radar criptografic, noduri orbitale, scut hexagonal și telemetrie HCI live) |
@@ -247,7 +247,7 @@ bin/proximity-lock-bt weather [--force]
    - Asigură-te că `bin/proximity-lock-bt`, `bin/install.sh` și `poster.sh` au bitul executabil (`chmod +x`) în indexul Git (`git update-index --chmod=+x ...`).
    - Inițializează repo-ul, creează commit-ul (`v1.4.0`) și urcă pe GitHub sub contul `samara-hub-ro`.
 4. **Înregistrare în Omarchy Marketplace**:
-   - Verifică faptul că `manifest.json` are `"id": "samara-hub-ro.proximity-lock"`, `"version": "1.6.0"`, `"author": "samara-hub-ro"`, `"license": "MIT"`, iar `preview.png` există în rădăcină.
+   - Verifică faptul că `manifest.json` are `"id": "samara-hub-ro.proximity-lock"`, `"version": "1.6.1"`, `"author": "samara-hub-ro"`, `"license": "MIT"`, iar `preview.png` există în rădăcină.
 
 ---
 

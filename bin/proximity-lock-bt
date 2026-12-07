@@ -1844,19 +1844,28 @@ def cmd_log_intruder(raw_attempt: str = "", raw_device_state: str = "") -> int:
         attempt = 0
     clean_state = sanitize_text(raw_device_state or "away", 24)
     now_local = time.localtime()
+    existing = load_intruders()
+    # The id is the entry's stable identity: strictly increasing, so a photo can never be attached to another entry.
+    entry_id = max(int(time.time() * 1000), max((int(i.get("id") or 0) for i in existing), default=0) + 1)
     entry = {
-        "id": int(time.time() * 1000),
+        "id": entry_id,
         "timestamp": time.strftime("%Y-%m-%d %H:%M:%S", now_local),
         "timeShort": time.strftime("%H:%M:%S", now_local),
         "dateShort": time.strftime("%d.%m.%Y", now_local),
         "attempt": attempt,
         "deviceState": clean_state,
     }
-    existing = load_intruders()
     updated = [entry] + existing[:49]
-    atomic_write_json(intruders_file_path(), {"version": 2, "entries": updated}, mode=0o600)
+    try:
+        atomic_write_json(intruders_file_path(), {"version": 2, "entries": updated}, mode=0o600)
+    except OSError:
+        # Not persisted: report no id, so the caller takes no photo for an entry that does not exist.
+        print(json.dumps({"ok": False, "intruderId": 0}))
+        return 1
     journal_event("wrong_password", {"attempt": attempt, "phone": clean_state})
-    print(json.dumps(collect_status(), ensure_ascii=False))
+    payload = collect_status()
+    payload["intruderId"] = entry_id
+    print(json.dumps(payload, ensure_ascii=False))
     return 0
 
 
@@ -1947,28 +1956,57 @@ def cmd_evidence_info() -> int:
     return 0
 
 
-def cmd_capture_evidence(attempt_id: str) -> int:
+def cmd_capture_evidence(raw_event_id: str) -> int:
+    """Take one photo for the failed-unlock entry with this id (as printed by `log-intruder`).
+
+    The id is validated against the persisted entries before the camera is touched: an unknown id,
+    a non-numeric one, or an entry that already has a photo takes no photo at all.
+    """
     settings = load_settings()
     if not settings.get("intruderPhoto"):
         print(json.dumps({"ok": False, "file": "", "reason": "disabled"}))
         return 0
+    try:
+        event_id = int(str(raw_event_id).strip())
+    except ValueError:
+        event_id = 0
+
+    def persisted_entries() -> List[Any]:
+        raw = load_json_file(intruders_file_path()) or {}
+        return raw.get("entries") if isinstance(raw.get("entries"), list) else []
+
+    def find(entries: List[Any]) -> Optional[Dict[str, Any]]:
+        return next((i for i in entries if isinstance(i, dict) and event_id > 0 and i.get("id") == event_id), None)
+
+    target = find(persisted_entries())
+    if target is None or target.get("photo"):
+        reason = "unknown-event" if target is None else "already-has-photo"
+        print(json.dumps({"ok": False, "file": "", "reason": reason}))
+        return 0
     result = proximity_evidence.capture_photo(str(settings.get("cameraDevice", "auto")))
     if result["ok"]:
-        raw = load_json_file(intruders_file_path()) or {}
-        entries = raw.get("entries") if isinstance(raw.get("entries"), list) else []
-        # `attempt_id` is the attempt number of the failure just logged; it belongs to the newest entry.
-        newest = next((i for i in entries if isinstance(i, dict)), None)
-        if newest is not None and str(newest.get("attempt")) == str(attempt_id):
+        entries = persisted_entries()
+        newest = find(entries)
+        attached = False
+        if newest is not None:
             newest["photo"] = result["file"]
-        for item in entries:
-            if isinstance(item, dict):
-                for gone in ("password", "masked", "stored"):
-                    item.pop(gone, None)
-        try:
-            atomic_write_json(intruders_file_path(), {"version": 2, "entries": entries}, mode=0o600)
-        except OSError:
-            pass
-    journal_event("intruder_photo", {"attempt": attempt_id, "ok": result["ok"], "file": result["file"], "reason": result["reason"]})
+            for item in entries:
+                if isinstance(item, dict):
+                    for gone in ("password", "masked", "stored"):
+                        item.pop(gone, None)
+            try:
+                atomic_write_json(intruders_file_path(), {"version": 2, "entries": entries}, mode=0o600)
+                attached = True
+            except OSError:
+                pass
+        if not attached:
+            # An orphan photo that no entry points to is not kept.
+            try:
+                os.remove(os.path.join(proximity_evidence.evidence_dir(), result["file"]))
+            except OSError:
+                pass
+            result = {"ok": False, "file": "", "reason": "not-attached"}
+    journal_event("intruder_photo", {"event": event_id, "ok": result["ok"], "file": result["file"], "reason": result["reason"]})
     print(json.dumps(result))
     return 0
 

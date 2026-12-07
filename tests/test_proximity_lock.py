@@ -321,32 +321,83 @@ class TestSecurityHardening(unittest.TestCase):
         with open(env["PROXIMITY_LOCK_INTRUDERS_FILE"], encoding="utf-8") as fh:
             return json.load(fh)["entries"]
 
-    def test_evidence_photo_attaches_to_the_newest_matching_attempt(self):
+    def _with_env(self, env, fn):
+        saved = {k: os.environ.get(k) for k in env}
+        os.environ.update({k: env[k] for k in env if k.startswith("PROXIMITY_LOCK_") or k == "XDG_RUNTIME_DIR"})
+        try:
+            return fn()
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+    def _log(self, attempt, state="away"):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = self.bt.cmd_log_intruder(attempt, state)
+        return rc, json.loads(buf.getvalue())
+
+    def test_evidence_photo_attaches_by_stable_event_id(self):
         bt = self.bt
         with tempfile.TemporaryDirectory() as tmp:
             env = self._env(tmp)
-            saved = {k: os.environ.get(k) for k in env}
-            os.environ.update({k: env[k] for k in env if k.startswith("PROXIMITY_LOCK_") or k == "XDG_RUNTIME_DIR"})
             real = bt.proximity_evidence.capture_photo
-            try:
+            calls = []
+
+            def run():
                 bt.atomic_write_json(env["PROXIMITY_LOCK_SETTINGS_FILE"], {"intruderPhoto": True})
+                rc1, first = self._log("2")
+                rc2, second = self._log("2")  # same attempt number, different event
+                self.assertEqual((rc1, rc2), (0, 0))
+                self.assertGreater(second["intruderId"], first["intruderId"])
+
+                def fake(device="auto", **kw):
+                    calls.append(device)
+                    return {"ok": True, "file": "x.jpg", "reason": ""}
+
+                bt.proximity_evidence.capture_photo = fake
                 with contextlib.redirect_stdout(io.StringIO()):
-                    bt.cmd_log_intruder("2", "away")
-                bt.proximity_evidence.capture_photo = lambda device="auto", **kw: {"ok": True, "file": "x.jpg", "reason": ""}
+                    bt.cmd_capture_evidence("999")      # unknown id: no camera, no photo
+                    bt.cmd_capture_evidence("abc")      # not an id
+                    bt.cmd_capture_evidence("0")
+                self.assertEqual(calls, [])
+                self.assertFalse(any(e.get("photo") for e in self._entries(env)))
                 with contextlib.redirect_stdout(io.StringIO()):
-                    bt.cmd_capture_evidence("1")  # stale attempt number: must not be attached
-                    entries = self._entries(env)
-                    self.assertNotIn("photo", entries[0])
-                    bt.cmd_capture_evidence("2")
-                entries = self._entries(env)
-                self.assertEqual(entries[0].get("photo"), "x.jpg")
+                    bt.cmd_capture_evidence(str(first["intruderId"]))  # the OLDER entry, not the newest
+                by_id = {e["id"]: e for e in self._entries(env)}
+                self.assertEqual(by_id[first["intruderId"]].get("photo"), "x.jpg")
+                self.assertFalse(by_id[second["intruderId"]].get("photo"))
+                with contextlib.redirect_stdout(io.StringIO()):
+                    bt.cmd_capture_evidence(str(first["intruderId"]))  # already has one: no second photo
+                self.assertEqual(len(calls), 1)
+
+            try:
+                self._with_env(env, run)
             finally:
                 bt.proximity_evidence.capture_photo = real
-                for k, v in saved.items():
-                    if v is None:
-                        os.environ.pop(k, None)
-                    else:
-                        os.environ[k] = v
+
+    def test_failed_log_write_reports_no_id_and_takes_no_photo(self):
+        bt = self.bt
+        with tempfile.TemporaryDirectory() as tmp:
+            env = self._env(tmp)
+            real_write = bt.atomic_write_json
+
+            def run():
+                def boom(*a, **kw):
+                    raise OSError("disk full")
+
+                bt.atomic_write_json = boom
+                rc, out = self._log("3")
+                self.assertEqual(rc, 1)
+                self.assertEqual(out, {"ok": False, "intruderId": 0})
+                self.assertFalse(os.path.exists(env["PROXIMITY_LOCK_INTRUDERS_FILE"]))
+
+            try:
+                self._with_env(env, run)
+            finally:
+                bt.atomic_write_json = real_write
 
     def test_unknown_rssi_is_fail_closed(self):
         m = self.bt.normalize_rssi_metrics(None, None, "BR/EDR", True)

@@ -1,7 +1,10 @@
 # Changelog
 
-## Unreleased
+## 1.6.1 — 2026-12-07
 
+Answers the maintainer review of 1.6.0 (marketplace #16552, Medium).
+
+- **The intruder photo is bound to a persisted entry.** `log-intruder` now writes the entry first and returns its stable `intruderId`; if the write fails it returns `{"ok": false, "intruderId": 0}` and exit code 1, and no photo is taken. `capture-evidence` takes that id (not an attempt number), validates it against the stored entries before touching the camera, attaches the photo to exactly that entry, refuses an unknown id or an entry that already has a photo, and discards the file if it cannot be attached. Ids are strictly increasing, so two failures with the same attempt number can never be confused. Covered by `tests/test_proximity_lock.py`.
 - `Panel.qml`: use `Commons.Color.*` instead of bare `Color.*`, which Qt 6.12 (Omarchy 4.5+) shadows with its own `Color` type (marketplace check `qt612-unqualified-color`).
 
 ## 1.6.0 — 2026-12-02
@@ -9,7 +12,7 @@
 Closes the three non-blocking notes of the marketplace review of 1.5.0 and two gaps found in an audit.
 
 - **Public context now really blocks hands-free unlock.** `context: public` was documented as "no automatic unlock" but the unlock decision never read it. `ProximityModel.isHandsFreeUnlockAllowed` is now part of the decision; with Public, the phone being near no longer unlocks (FIDO2 key or password still do). Covered by `tests/test_unlock_gate.py`.
-- **Intruder photo is wired.** With `intruderPhoto` on, a failed unlock takes one frame after the journal entry exists and attaches it to that entry (`capture-evidence <attempt number>`). Off by default; the typed password is still never read.
+- **Intruder photo is wired.** With `intruderPhoto` on, a failed unlock takes one frame after the journal entry exists and attaches it to that entry (`capture-evidence <entry id>`, since 1.6.1). Off by default; the typed password is still never read.
 - **Docs:** README and manuals now list every outgoing request (Open-Meteo, Feodo/abuse.ch, SANS ISC, GitHub advisories) and explain that enrollment and reconnect can change Bluetooth trust and adapter state.
 - `BarWidget.qml`: renamed the local `settings` property to `lockSettings` so it no longer shadows the base type's property.
 - Tests no longer write to the real journal, baseline or evidence folder.
