@@ -378,6 +378,68 @@ class TestSecurityHardening(unittest.TestCase):
             finally:
                 bt.proximity_evidence.capture_photo = real
 
+    def test_clear_during_photo_is_not_undone_and_new_entry_is_not_lost(self):
+        bt = self.bt
+        with tempfile.TemporaryDirectory() as tmp:
+            env = self._env(tmp)
+            real = bt.proximity_evidence.capture_photo
+            evidence = env["PROXIMITY_LOCK_EVIDENCE_DIR"]
+
+            def run():
+                bt.atomic_write_json(env["PROXIMITY_LOCK_SETTINGS_FILE"], {"intruderPhoto": True})
+                _, first = self._log("1")
+                os.makedirs(evidence, exist_ok=True)
+
+                def fake_with(action):
+                    def fake(device="auto", **kw):
+                        action()  # happens while the camera is "busy", i.e. outside the lock
+                        with open(os.path.join(evidence, "p.jpg"), "wb") as fh:
+                            fh.write(b"x" * 600)
+                        return {"ok": True, "file": "p.jpg", "reason": ""}
+                    return fake
+
+                # 1) Clear while the camera runs: the photo is dropped and the cleared entries do not come back.
+                def clear():
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        bt.cmd_clear_intruders()
+                bt.proximity_evidence.capture_photo = fake_with(clear)
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    bt.cmd_capture_evidence(str(first["intruderId"]))
+                self.assertEqual(json.loads(buf.getvalue())["reason"], "not-attached")
+                self.assertEqual(self._entries(env), [])
+                self.assertFalse(os.path.exists(os.path.join(evidence, "p.jpg")))
+
+                # 2) A newer failed unlock is logged while the camera runs: it survives and the photo lands on the right entry.
+                _, older = self._log("1")
+                newer = {}
+
+                def log_newer():
+                    newer.update(self._log("2")[1])
+                bt.proximity_evidence.capture_photo = fake_with(log_newer)
+                with contextlib.redirect_stdout(io.StringIO()):
+                    bt.cmd_capture_evidence(str(older["intruderId"]))
+                by_id = {e["id"]: e for e in self._entries(env)}
+                self.assertEqual(set(by_id), {older["intruderId"], newer["intruderId"]})
+                self.assertEqual(by_id[older["intruderId"]].get("photo"), "p.jpg")
+                self.assertFalse(by_id[newer["intruderId"]].get("photo"))
+
+            try:
+                self._with_env(env, run)
+            finally:
+                bt.proximity_evidence.capture_photo = real
+
+    def test_parallel_failed_unlocks_are_all_kept_with_unique_ids(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = self._env(tmp)
+            procs = [subprocess.Popen([BT_BIN, "log-intruder", str(n), "away"], env=env,
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for n in range(1, 11)]
+            outs = [p.communicate(timeout=60) for p in procs]
+            self.assertTrue(all(p.returncode == 0 for p in procs), [o[1] for o in outs])
+            entries = self._entries(env)
+            self.assertEqual(sorted(e["attempt"] for e in entries), list(range(1, 11)))
+            self.assertEqual(len({e["id"] for e in entries}), 10)
+
     def test_failed_log_write_reports_no_id_and_takes_no_photo(self):
         bt = self.bt
         with tempfile.TemporaryDirectory() as tmp:

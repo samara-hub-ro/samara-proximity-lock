@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.6.2 — 2026-12-07
+
+Answers the maintainer review of 1.6.1 (marketplace #17321, Medium).
+
+- **One shared lock for the intruder log.** The photo helper now runs alongside log and clear operations, and each of them read, modified and rewrote the whole file, so one could overwrite a newer failed-unlock entry or bring back entries that had just been cleared. `log-intruder`, `clear-intruders`, the photo attachment and the legacy scrub now all hold the same exclusive `flock` (`proximity-lock-intruders.json.lock`, mode 0600) across the whole read, modify and write. The camera still runs outside the lock (it is slow); the event is looked up again under the lock and only an entry that still exists, and has no photo yet, receives the image. Otherwise the photo file is deleted (`not-attached`). If the lock cannot be taken, `log-intruder` and `clear-intruders` fail instead of writing unlocked. Covered by tests: clear while the camera runs, a newer entry logged while the camera runs, and ten parallel failed unlocks.
+
 ## 1.6.1 — 2026-12-07
 
 Answers the maintainer review of 1.6.0 (marketplace #16552, Medium).

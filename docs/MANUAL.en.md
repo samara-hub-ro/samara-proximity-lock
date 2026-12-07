@@ -82,6 +82,7 @@ Two different files with different purposes:
 | File | Holds | Passwords |
 |---|---|---|
 | `proximity-lock-intruders.json` | the last 50 failed attempts, shown on screen and in the panel | **never**: only the time, the attempt number and the phone state |
+| `proximity-lock-intruders.json.lock` | empty lock file: every write to the file above (log, clear, photo attach) takes it, so writes cannot overwrite each other | nothing |
 | `proximity-lock-journal.jsonl` | events: lock, unlock, wrong password, photo, setting changes, alerts seen, baseline accepted | never |
 
 **Wrong passwords: what is shown and what is saved.** The plugin **never reads, shows or stores** the password you type. It stays inside the authentication flow (PAM) and is cleared as soon as PAM answers. A failed attempt is recorded only as **the time, the attempt number and the phone state**, and the lock screen shows exactly that ("Attempt #3 · 12:34:07"). The deterrent effect remains: whoever tries sees it was recorded.

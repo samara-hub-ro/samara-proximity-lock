@@ -107,6 +107,7 @@ Sunt două fișiere diferite, cu scopuri diferite:
 | Fișier | Conține | Parole |
 |---|---|---|
 | `proximity-lock-intruders.json` | ultimele 50 de încercări eșuate, afișate pe ecran și în panou | **niciodată**: doar ora, numărul încercării și starea telefonului |
+| `proximity-lock-intruders.json.lock` | fișier de lock gol: orice scriere în fișierul de mai sus (log, ștergere, atașare poză) îl ia, ca scrierile să nu se suprapună | nimic |
 | `proximity-lock-journal.jsonl` | evenimente: parolă greșită, fotografie, schimbări de setări, baseline acceptat | **niciodată** |
 
 **Parolele greșite: ce se vede și ce se salvează.** Pluginul **nu citește, nu afișează și nu salvează niciodată**

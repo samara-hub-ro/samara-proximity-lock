@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "samara-hub-ro.proximity-lock",
   "name": "Proximity Lock",
-  "version": "1.6.1",
+  "version": "1.6.2",
   "author": "samara-hub-ro",
   "license": "MIT",
   "description": "Phone proximity lock with a Presence Halo lock screen: cryptographically verified Bluetooth, 7 live system-security sectors (defense, configuration, devices, exposure, traffic, AI agents, privacy), a tamper-evident journal, optional intruder photo, discreet mode, and a SAMARA seed that grows into a tree.",

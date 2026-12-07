@@ -16,6 +16,7 @@ Performs multi-layered Bluetooth authentication and proximity verification:
    normalization across Classic BR/EDR (Golden Receive Power Range dB) and BLE (absolute dBm).
 """
 
+import contextlib
 import fcntl
 import hashlib
 import json
@@ -236,6 +237,55 @@ def load_settings() -> Dict[str, Any]:
     return merged
 
 
+_INTRUDERS_LOCK_DEPTH = 0
+_INTRUDERS_LOCK_FD: Optional[int] = None
+
+
+@contextlib.contextmanager
+def intruders_lock():
+    """The one exclusive lock for every read-modify-write of the intruder log: log-intruder,
+    clear-intruders, the photo attachment and the legacy scrub. Held across the whole
+    read -> modify -> write, so no writer can overwrite another's newer entry or bring back
+    entries that were just cleared. Re-entrant within a process. Raises OSError if the lock
+    file cannot be opened; callers treat that as "not persisted"."""
+    global _INTRUDERS_LOCK_DEPTH, _INTRUDERS_LOCK_FD
+    if _INTRUDERS_LOCK_DEPTH == 0:
+        path = intruders_file_path() + ".lock"
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        except OSError:
+            os.close(fd)
+            raise
+        _INTRUDERS_LOCK_FD = fd
+    _INTRUDERS_LOCK_DEPTH += 1
+    try:
+        yield
+    finally:
+        _INTRUDERS_LOCK_DEPTH -= 1
+        if _INTRUDERS_LOCK_DEPTH == 0 and _INTRUDERS_LOCK_FD is not None:
+            fd, _INTRUDERS_LOCK_FD = _INTRUDERS_LOCK_FD, None
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
+
+
+def scrub_legacy_intruders() -> None:
+    """Entries written before 1.5.0 carried the typed password (or part of it): remove those fields from disk.
+    Re-reads the file under the lock, so it cannot overwrite an entry written since it was first read."""
+    with intruders_lock():
+        raw = load_json_file(intruders_file_path()) or {}
+        entries = raw.get("entries") if isinstance(raw.get("entries"), list) else []
+        for item in entries:
+            if isinstance(item, dict):
+                for gone in ("password", "masked", "stored"):
+                    item.pop(gone, None)
+        atomic_write_json(intruders_file_path(), {"version": 2, "entries": entries}, mode=0o600)
+
+
 def load_intruders() -> List[Dict[str, Any]]:
     data = load_json_file(intruders_file_path())
     if not data or not isinstance(data.get("entries"), list):
@@ -261,7 +311,7 @@ def load_intruders() -> List[Dict[str, Any]]:
     if legacy:
         # Entries written before 1.5.0 carried the typed password (or part of it): scrub them from disk.
         try:
-            atomic_write_json(intruders_file_path(), {"version": 2, "entries": out}, mode=0o600)
+            scrub_legacy_intruders()
         except OSError:
             pass
     return out
@@ -1844,20 +1894,20 @@ def cmd_log_intruder(raw_attempt: str = "", raw_device_state: str = "") -> int:
         attempt = 0
     clean_state = sanitize_text(raw_device_state or "away", 24)
     now_local = time.localtime()
-    existing = load_intruders()
-    # The id is the entry's stable identity: strictly increasing, so a photo can never be attached to another entry.
-    entry_id = max(int(time.time() * 1000), max((int(i.get("id") or 0) for i in existing), default=0) + 1)
-    entry = {
-        "id": entry_id,
-        "timestamp": time.strftime("%Y-%m-%d %H:%M:%S", now_local),
-        "timeShort": time.strftime("%H:%M:%S", now_local),
-        "dateShort": time.strftime("%d.%m.%Y", now_local),
-        "attempt": attempt,
-        "deviceState": clean_state,
-    }
-    updated = [entry] + existing[:49]
     try:
-        atomic_write_json(intruders_file_path(), {"version": 2, "entries": updated}, mode=0o600)
+        with intruders_lock():
+            existing = load_intruders()
+            # The id is the entry's stable identity: strictly increasing, so a photo can never be attached to another entry.
+            entry_id = max(int(time.time() * 1000), max((int(i.get("id") or 0) for i in existing), default=0) + 1)
+            entry = {
+                "id": entry_id,
+                "timestamp": time.strftime("%Y-%m-%d %H:%M:%S", now_local),
+                "timeShort": time.strftime("%H:%M:%S", now_local),
+                "dateShort": time.strftime("%d.%m.%Y", now_local),
+                "attempt": attempt,
+                "deviceState": clean_state,
+            }
+            atomic_write_json(intruders_file_path(), {"version": 2, "entries": [entry] + existing[:49]}, mode=0o600)
     except OSError:
         # Not persisted: report no id, so the caller takes no photo for an entry that does not exist.
         print(json.dumps({"ok": False, "intruderId": 0}))
@@ -1870,7 +1920,12 @@ def cmd_log_intruder(raw_attempt: str = "", raw_device_state: str = "") -> int:
 
 
 def cmd_clear_intruders() -> int:
-    atomic_write_json(intruders_file_path(), {"version": 1, "entries": []}, mode=0o600)
+    try:
+        with intruders_lock():
+            atomic_write_json(intruders_file_path(), {"version": 1, "entries": []}, mode=0o600)
+    except OSError:
+        print(json.dumps({"ok": False}))
+        return 1
     print(json.dumps(collect_status(), ensure_ascii=False))
     return 0
 
@@ -1985,20 +2040,23 @@ def cmd_capture_evidence(raw_event_id: str) -> int:
         return 0
     result = proximity_evidence.capture_photo(str(settings.get("cameraDevice", "auto")))
     if result["ok"]:
-        entries = persisted_entries()
-        newest = find(entries)
         attached = False
-        if newest is not None:
-            newest["photo"] = result["file"]
-            for item in entries:
-                if isinstance(item, dict):
-                    for gone in ("password", "masked", "stored"):
-                        item.pop(gone, None)
-            try:
-                atomic_write_json(intruders_file_path(), {"version": 2, "entries": entries}, mode=0o600)
-                attached = True
-            except OSError:
-                pass
+        try:
+            # The camera ran outside the lock (it is slow); the event is looked up again under the lock, because a
+            # Clear or a newer log entry may have happened meanwhile. Only an entry that still exists gets the photo.
+            with intruders_lock():
+                entries = persisted_entries()
+                newest = find(entries)
+                if newest is not None and not newest.get("photo"):
+                    newest["photo"] = result["file"]
+                    for item in entries:
+                        if isinstance(item, dict):
+                            for gone in ("password", "masked", "stored"):
+                                item.pop(gone, None)
+                    atomic_write_json(intruders_file_path(), {"version": 2, "entries": entries}, mode=0o600)
+                    attached = True
+        except OSError:
+            attached = False
         if not attached:
             # An orphan photo that no entry points to is not kept.
             try:
